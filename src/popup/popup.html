@@ -2,120 +2,228 @@
 <html lang="zh-Hans">
 <head>
   <meta charset="utf-8" />
+  <meta name="color-scheme" content="light dark" />
   <title>叫你翻译你聋吗</title>
   <style>
     :root {
-      --paper: #f3e9d2;
-      --card: #fbf4de;
-      --ink: #2b2620;
-      --muted: #9b8c6d;
-      --line: #2b2620;
-      --red: #b03a2e;
-      --red-deep: #8f2c22;
-      --serif: "Songti SC", "STSong", "SimSun", serif;
-      --kai: "Kaiti SC", "STKaiti", "KaiTi", serif;
+      color-scheme: light dark;
+      --bg: light-dark(#f7f8fa, #0f1115);
+      --surface: light-dark(#ffffff, #171a21);
+      --track: light-dark(#eaeef4, #202530);
+      --ink: light-dark(#111827, #f3f4f6);
+      --muted: light-dark(#4b5563, #9ca3af);
+      --border: light-dark(rgba(17, 24, 39, 0.11), rgba(255, 255, 255, 0.11));
+      --border-strong: light-dark(rgba(17, 24, 39, 0.22), rgba(255, 255, 255, 0.22));
+      --accent: light-dark(#2563eb, #60a5fa);
+      --accent-hover: light-dark(#1d4ed8, #93c5fd);
+      --accent-ink: light-dark(#ffffff, #0b1120);
+      --ok: light-dark(#15803d, #4ade80);
+      --warn: light-dark(#b45309, #fbbf24);
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      accent-color: var(--accent);
     }
+
     * { box-sizing: border-box; }
     html, body { margin: 0; }
     body {
-      width: 360px;
-      padding: 16px 16px 18px;
-      background: var(--paper);
+      width: 344px;
+      padding: 16px;
+      background: var(--bg);
       color: var(--ink);
-      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font: 14px/1.5 var(--sans);
     }
 
-    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
-    .brand img { width: 34px; height: 34px; border-radius: 8px; }
-    .brand .name { font-family: var(--kai); font-weight: 700; font-size: 19px; line-height: 1.1; }
-    .brand .sub { font-size: 11px; color: var(--muted); font-style: italic; }
-    .seal {
-      margin-left: auto; width: 30px; height: 30px;
-      display: flex; align-items: center; justify-content: center;
-      background: var(--red); color: var(--paper);
-      font-family: var(--serif); font-size: 16px;
-      border-radius: 6px; transform: rotate(-4deg);
-      box-shadow: 1px 1px 0 var(--red-deep);
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    header img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      flex: none;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .icon-btn {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--muted);
+      cursor: pointer;
+      transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .icon-btn:hover { color: var(--ink); border-color: var(--border-strong); }
+    .icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .section {
+      padding: 14px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .field-label {
+      display: block;
+      margin: 0 0 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
     }
 
-    .using {
-      background: var(--card); border: 2px solid var(--line); border-radius: 12px;
-      padding: 12px 14px; box-shadow: 3px 3px 0 rgba(43, 38, 32, 0.12);
-      margin-bottom: 6px; display: flex; align-items: flex-start; gap: 10px;
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 3px;
+      padding: 3px;
+      background: var(--track);
+      border-radius: 9px;
     }
-    .using .label { font-size: 12px; color: var(--muted); }
-    .using .be-name {
-      font-family: var(--serif); font-weight: 700; font-size: 18px;
-      display: flex; align-items: center; gap: 6px; margin-top: 2px;
+    .segmented button {
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 6px 4px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .using .badge {
-      font-size: 11px; border: 1px solid var(--line); border-radius: 5px;
-      padding: 0 5px; font-weight: 600; font-family: var(--serif);
+    .segmented button:hover { color: var(--ink); }
+    .segmented button[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      border-color: var(--border);
     }
-    .using .meta { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 5px; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #3a9d4b; display: inline-block; }
-    .swap-be {
-      margin-left: auto; font-family: var(--serif); font-size: 15px; font-weight: 700;
-      background: var(--card); color: var(--ink); border: 2px solid var(--line); border-radius: 9px;
-      padding: 6px 12px; cursor: pointer; box-shadow: 2px 2px 0 var(--line);
-    }
-    .swap-be:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--line); }
+    .segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-    .row { display: flex; align-items: center; gap: 10px; margin: 12px 2px 4px; }
-    .row .k { width: 40px; color: var(--muted); font-size: 13px; }
+    .status-line {
+      margin: 10px 0 0;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: none;
+      background: var(--ok);
+    }
+    .status-line[data-state="warn"] .status-dot { background: var(--warn); }
+    .status-line[data-state="warn"] { color: var(--warn); }
+    .status-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lang-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .lang-row label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
     select {
-      flex: 1; font: inherit; padding: 7px 9px;
-      border: 1.5px dashed var(--line); border-radius: 8px;
-      background: transparent; color: var(--ink);
+      flex: 1;
+      min-width: 0;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      cursor: pointer;
+      transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .row .note { font-size: 12px; color: var(--muted); }
+    select:hover { border-color: var(--border-strong); }
+    select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-    .go-row { display: flex; gap: 10px; margin-top: 20px; }
-    .go {
-      flex: 1; background: var(--red); color: #fff;
-      border: 2px solid var(--line); border-radius: 11px;
-      font-family: var(--serif); font-weight: 700; font-size: 18px; letter-spacing: 2px;
-      padding: 13px 0; cursor: pointer; box-shadow: 3px 3px 0 var(--line);
+    .src-note {
+      margin: 8px 0 0;
+      font-size: 13px;
+      color: var(--muted);
     }
-    .go:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--line); }
-    .gear {
-      width: 50px; background: var(--card); border: 2px solid var(--line); border-radius: 11px;
-      font-size: 18px; cursor: pointer; box-shadow: 3px 3px 0 var(--line);
+
+    .actions {
+      padding-top: 14px;
     }
-    .gear:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--line); }
+    .primary-btn {
+      width: 100%;
+      padding: 10px 14px;
+      border: 0;
+      border-radius: 9px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .primary-btn:hover { background: var(--accent-hover); }
+    .primary-btn:active { transform: translateY(1px); }
+    .primary-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; }
+      .primary-btn:active { transform: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="brand">
+  <header>
     <img id="logo" alt="" />
-    <div>
-      <div class="name">叫你翻译你聋吗</div>
-      <div class="sub">translate or be deaf</div>
+    <h1>叫你翻译你聋吗</h1>
+    <button class="icon-btn" id="openOptions" type="button" title="打开设置" aria-label="打开设置">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+      </svg>
+    </button>
+  </header>
+
+  <section class="section">
+    <span class="field-label">翻译服务</span>
+    <div class="segmented" role="tablist" aria-label="选择翻译服务" id="backendTabs">
+      <button type="button" role="tab" data-backend="chrome" aria-selected="true">Chrome 自带</button>
+      <button type="button" role="tab" data-backend="custom" aria-selected="false">自定义端点</button>
     </div>
-    <div class="seal">壹</div>
-  </div>
+    <p class="status-line" id="beStatus" data-state="ok">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span class="status-text" id="beMeta">离线就绪</span>
+    </p>
+  </section>
 
-  <div class="using">
-    <div>
-      <div class="label">正在用</div>
-      <div class="be-name" id="beName">—</div>
-      <div class="meta"><span class="dot"></span><span id="beMeta">就绪</span></div>
+  <section class="section">
+    <div class="lang-row">
+      <label for="targetLanguage">目标语言</label>
+      <select id="targetLanguage"></select>
     </div>
-    <button class="swap-be" id="swapBe" title="切换翻译服务">换</button>
-  </div>
+    <p class="src-note" id="srcNote">源语言：自动识别</p>
+  </section>
 
-  <div class="row">
-    <span class="k">翻成</span>
-    <select id="targetLanguage"></select>
-  </div>
-  <div class="row">
-    <span class="k"></span>
-    <span class="note" id="srcNote">· 自动识别源</span>
-  </div>
-
-  <div class="go-row">
-    <button class="go" id="translatePage">翻这一页</button>
-    <button class="gear" id="openOptions" title="设置">⚙</button>
+  <div class="actions">
+    <button class="primary-btn" id="translatePage" type="button">翻这一页</button>
   </div>
 
   <script type="module" src="./popup.ts"></script>

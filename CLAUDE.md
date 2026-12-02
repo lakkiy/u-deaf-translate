@@ -63,6 +63,10 @@ Default to surfacing uncertainty, not hiding it.
 
 GNU Emacs / ChangeLog 风格。需要时调 `emacs-commit` skill。不加 `Co-Authored-By` 等 trailer，除非用户明确要求。
 
+## 浏览器支持策略
+
+仅面向 Chrome 138+ / Edge 148+ 桌面版。可直接使用已在该版本上线的现代 Web API（如 `light-dark()`、Popover API、`AbortSignal.timeout`、`Error({ cause })`），无需引入跨浏览器 polyfill 或旧浏览器 CSS fallback。
+
 ## 沟通语言
 
 简体中文。

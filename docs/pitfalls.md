@@ -33,11 +33,6 @@
 - **现象：** 不支持的语言对返回 "Unable to create translator for the given source and target language."
 - **修复：** 捕获后用 `Intl.DisplayNames(['zh-Hans'], { type: 'language' })` 把 BCP 47 代码转成中文名，抛"暂不支持「冰岛语」翻译为简体中文"。原始错误用 `console.error` 保留。
 
-### DeepSeek 当前 endpoint 是 `/chat/completions`（无 `/v1`），翻译要主动 disable thinking
-- **现象：** 之前按 OpenAI 惯例填 `https://api.deepseek.com/v1/chat/completions`；模型名也凭印象用 `deepseek-chat` / `deepseek-reasoner`。
-- **真相：** 官方文档（api-docs.deepseek.com/zh-cn/api/create-chat-completion）当前路径是 POST `/chat/completions`（无 `/v1`），且 model 可选值只列了 `deepseek-v4-flash` / `deepseek-v4-pro`。文档同时定义了 `thinking: { type: "enabled" | "disabled" }`，默认 enabled——pro 模型默认开思考会显著拖慢响应、且响应里可能混入 reasoning 内容污染译文。
-- **修复：** `DEEPSEEK_ENDPOINT` 改成 `https://api.deepseek.com/chat/completions`；`DEEPSEEK_EXTRA_PARAMS` 加 `"thinking": {"type": "disabled"}`。教训：第三方 API 不要按 OpenAI 惯例脑补 endpoint，去文档确认。
-
 ### `mlx_lm.server` 收到不匹配的 `model` 字段会尝试 download 然后 404
 - **现象：** 配了本地 mlx_lm endpoint，翻译报 `HTTP 404: {"error": "[Errno 2] No such file or directory: 'config.json'"}`。启动参数：`mlx_lm.server --model mlx-community/Hy-MT2-1.8B-4bit`。
 - **真相：** mlx_lm.server 每个请求都检查 `model` 字段，跟当前加载的不一致就尝试重新 load——若 model 名不存在（或 placeholder 误导用户填错）就找不到 `config.json` → 404。问题不在 max_tokens 之类的生成参数，纯粹是 model 名问题。
@@ -49,7 +44,7 @@
 - **修复：** `translate()` 内的循环加 try/catch，调 `friendlyTranslateError(rawMessage, sourceLanguage)` 把已知英文模式映射成中文（"无法翻译这段文本（可能太短或不是有效的英语内容）"），原始错误保留在 `console.error`。同时映射了 "not available / unavailable" → "翻译服务暂不可用"。
 
 ### 浏览器没有 Translator API 时，气泡显示裸的 "Translator is not defined"
-- **现象：** （2026-10 代码审查时读出来的，未在真机复现）选了 Chrome 后端但浏览器没有内置 AI 时，气泡里会是一句英文 `Translator is not defined`；同时 content script 每个页面加载都 `console.warn` 一次"Chrome Translator API 不可用"，哪怕用户用的是 DeepSeek / 自定义端点。
+- **现象：** （2026-10 代码审查时读出来的，未在真机复现）选了 Chrome 后端但浏览器没有内置 AI 时，气泡里会是一句英文 `Translator is not defined`；同时 content script 每个页面加载都 `console.warn` 一次"Chrome Translator API 不可用"，哪怕用户用的是自定义端点。
 - **真相：** 可用性检查放在 content.ts 模块顶层，只打日志、不管当前后端；真正调用处 `Translator.create()` 没有判空，`ReferenceError` 的 message 原样进了气泡。
 - **修复：** 删掉顶层的 `isApiAvailable()` 警告，把判空挪到使用点 `translate/chrome.ts` 的 `createTranslator()`，抛一句可读的中文错误（提示可换用其他翻译服务）。教训：可用性检查放在使用点，别放在入口。
 
@@ -231,6 +226,26 @@
 ### LanguageDetector 对短文本置信度低 / 返回 `und`
 - **现象：** 选单词或几个字符时检测结果不可信。
 - **修复：** 置信度 < 0.5 或返回 'und' 时默认按英语兜底，气泡加"（源语言不确定）"提示。
+
+### 关闭气泡后在飞翻译回调把气泡重新弹回屏幕
+- **现象：** 用 LLM 后端点击翻译后立刻滚走或点空白关闭，过一两秒译文气泡又在旧位置弹出来。
+- **真相：** `mousedown`/`scroll` 只调了 `hide()` 没递增 `currentSessionId`，正在执行的 `runTranslation` 完成后仍通过 `session === currentSessionId` 检查。
+- **修复：** `src/content/content.ts` 统一走 `dismissBubble()`（清定时 + `currentSessionId++` + `hide()`），同时支持 `Esc` 关闭并将 `mouseup` 限制为左键 `event.button === 0`。
+
+### Chrome AI `create()` 在切 tab 或超时后才 resolve 导致隐藏 tab 泄漏配额
+- **现象：** 触发翻译后立即切走 tab，或 `Translator.create()` 超过 60s 后才 resolve，新实例依然留在后台占 Chrome 全局 service count 配额；另外 `LanguageDetector.create()` 一旦失败，`detectorPromise` 会永久缓存 rejected 状态。
+- **真相：** `destroyAll()` 只销毁当时已在 `liveTranslators`/`liveDetector` 里的实例，管不到 in-flight 的 `create()`；`getDetector()` 也没在 reject 时清空缓存，且非用户手势下（如整页翻译 IntersectionObserver）调用 `LanguageDetector.create()` 可能抛 `NotAllowedError` 连带拖垮 LLM 后端。
+- **修复：** `src/translate/chrome.ts` 引入 `generation` 代数计数器（`destroyAll` 递增），`create()` resolve 时若代数失配或已超时立即 `destroy()`；`getDetector()` 失败清缓存且 `detectLanguage()` 捕获异常退回启发式判断（并将采样截断至 1000 字符防 `QuotaExceededError`）。
+
+### 靠页面右边缘展开宽气泡时，旧 `left` 挤压导致宽高测量失准
+- **现象：** 鼠标在视口最右侧选词，32px 触发器展开成 360px 译文气泡后位置明显偏离鼠标。
+- **真相：** `renderState` 先在触发器旧的靠右 `left` 上渲染宽气泡，元素被视口右边缘挤压折行，随后 `getBoundingClientRect()` 量到偏窄偏高的错误尺寸，移到左侧重新撑宽后产生错位。
+- **修复：** `src/content/bubble.ts` 的 `positionHost()` 测量前先把 `host` 的 `left/top` 归零，量完真实尺寸再写入最终坐标。
+
+### `popover="manual"` 叠加行内 `all: initial` 会让 `hidePopover()` 无法隐藏元素
+- **现象：** 划词出现翻译图标后，点击页面空白处取消选中或滚动页面，图标仍然卡在原位不消失。
+- **真相：** 浏览器隐藏关闭状态的 popover 靠的是 UA 样式 `[popover]:not(:popover-open) { display: none; }`；而给 host 设行内 `host.style.all = 'initial'` 会把 `display` 重置为 `inline`（author 行内优先级高于 UA），导致 `hidePopover()` 只退出 Top Layer 却继续以 `position: fixed` 渲染在页面上。
+- **修复：** `src/content/bubble.ts` 在 `ensure()`/`hide()` 显式设置 `display: none !important`，在 `show()`/`showNotice()` 显式切回 `display: block !important`；同时在 `content.ts` 补 `selectionchange` 与 `window.blur` 收口（并在点击 trigger 图标的 `mousedown` 上 `preventDefault()` 避免误清选区）。已由 `tests/bubble.test.ts` 回归锁定。
 
 ## 浏览器限制（无解 / 设计绕过）
 

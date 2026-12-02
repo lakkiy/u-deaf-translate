@@ -1,19 +1,13 @@
-// 翻译气泡 UI。
-// 用 Shadow DOM（mode: 'closed'）完全隔离页面 CSS，防止页面样式污染气泡，
-// 也防止气泡样式影响页面。
-// 主题（亮/暗）跟随系统：用 prefers-color-scheme 媒体查询切换 CSS 变量。
-
-// 触发器图标内联进 JS：免得动 web_accessible_resources，content script
-// 在任意页面都能直接用
+import { getLanguageDisplayName } from '../languages';
 import triggerIconUrl from './trigger-icon.png?inline';
 
 export type BubbleState =
   | { kind: 'trigger'; onClick: () => void }
   | { kind: 'translating' }
-  | { kind: 'translated'; text: string; uncertain: boolean }
-  | { kind: 'error'; message: string };
+  | { kind: 'translated'; text: string; targetLanguage: string; uncertainLanguage?: string }
+  | { kind: 'error'; message: string }
+  | { kind: 'notice'; message: string };
 
-/** 屏幕坐标（viewport-relative）。气泡会显示在它的右下方（边缘不够则翻转）。 */
 export interface Anchor {
   x: number;
   y: number;
@@ -21,65 +15,73 @@ export interface Anchor {
 
 const HOST_ID = 'tnyl-bubble-host';
 const BUBBLE_MAX_WIDTH = 360;
-const BUBBLE_EST_HEIGHT = 80; // 用于翻转判断的高度估值，实际渲染后会再修正
+const BUBBLE_EST_HEIGHT = 80;
 const GAP_PX = 12;
 const VIEWPORT_PADDING = 8;
 
 let hostEl: HTMLDivElement | null = null;
 let bubbleEl: HTMLDivElement | null = null;
-// 最近一次 show() 传入的 state，用于让 click 监听器知道当前是否处于 trigger 态
 let currentState: BubbleState | null = null;
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearNoticeTimer(): void {
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+}
 
 function ensure(): { host: HTMLDivElement; bubble: HTMLDivElement } {
-  // 某些站点（Gmail / Notion）会重写 DOM，host 可能被删掉，懒重建
   if (hostEl && bubbleEl && document.documentElement.contains(hostEl)) {
     return { host: hostEl, bubble: bubbleEl };
   }
 
   const host = document.createElement('div');
   host.id = HOST_ID;
-  // 用 all: initial 让页面 CSS 不影响 host 自身的盒模型
+  // popover="manual" 进入浏览器 Top Layer，不会被页面原生 <dialog>/popover 遮挡
+  // 注意：all: initial 会以行内 author 优先级覆盖 UA 的 [popover]:not(:popover-open) { display: none }，
+  // 因此必须显式在 show/hide 中切换 display
+  host.popover = 'manual';
   host.style.all = 'initial';
-  // 这些 4 个属性 all: initial 也会重置，需要在之后再设
-  host.style.position = 'absolute';
+  host.style.setProperty('display', 'none', 'important');
+  host.style.position = 'fixed';
+  host.style.inset = 'auto';
   host.style.top = '0';
   host.style.left = '0';
-  host.style.zIndex = '2147483647'; // 32-bit 最大整数，胜过几乎所有页面 z-index
-  host.style.pointerEvents = 'none'; // 气泡本体上再开 auto
-  host.style.visibility = 'hidden';
+  host.style.margin = '0';
+  host.style.padding = '0';
+  host.style.border = '0';
+  host.style.background = 'transparent';
+  host.style.overflow = 'visible';
+  host.style.pointerEvents = 'none';
 
-  // 用 documentElement 而不是 body：document_start 时 body 可能还不存在
   document.documentElement.appendChild(host);
 
   const shadow = host.attachShadow({ mode: 'closed' });
-
   const style = document.createElement('style');
   style.textContent = `
     :host {
-      --bg: #ffffff;
-      --color: #1a1a1a;
-      --hint: #666666;
-      --border: 1px solid rgba(0, 0, 0, 0.12);
-      --shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-      --error: #c0392b;
-    }
-    @media (prefers-color-scheme: dark) {
-      :host {
-        --bg: #1f1f1f;
-        --color: #f5f5f5;
-        --hint: #aaaaaa;
-        --border: 1px solid rgba(255, 255, 255, 0.1);
-        --shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
-        --error: #ff8080;
-      }
+      color-scheme: light dark;
+      --bg: light-dark(#ffffff, #171a21);
+      --color: light-dark(#111827, #f3f4f6);
+      --hint: light-dark(#4b5563, #9ca3af);
+      --border: 1px solid light-dark(rgba(17, 24, 39, 0.12), rgba(255, 255, 255, 0.12));
+      --shadow: light-dark(0 8px 24px rgba(17, 24, 39, 0.12), 0 8px 28px rgba(0, 0, 0, 0.55));
+      --error: light-dark(#dc2626, #f87171);
+      --scroll-thumb: light-dark(rgba(17, 24, 39, 0.22), rgba(255, 255, 255, 0.24));
     }
 
     .bubble {
       pointer-events: auto;
       box-sizing: border-box;
-      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font: 14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      opacity: 1;
+      transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    /* trigger 直接用图标，不要外框；图标本身就是完整的贴纸设计 */
+    @starting-style {
+      .bubble { opacity: 0; }
+    }
+
     .bubble.trigger,
     .bubble.translating {
       display: inline-flex;
@@ -91,10 +93,9 @@ function ensure(): { host: HTMLDivElement; bubble: HTMLDivElement } {
     }
     .bubble.trigger {
       cursor: pointer;
-      transition: transform 0.12s ease-out;
     }
     .bubble.trigger:hover {
-      transform: scale(1.12);
+      transform: scale(1.1);
     }
     .bubble.trigger img {
       width: 100%;
@@ -103,54 +104,64 @@ function ensure(): { host: HTMLDivElement; bubble: HTMLDivElement } {
       pointer-events: none;
       -webkit-user-drag: none;
     }
-    /* translating 套一个轻量底色让 spinner 看得清 */
+
     .bubble.translating {
       background: var(--bg);
       border: var(--border);
       border-radius: 8px;
       box-shadow: var(--shadow);
     }
-    /* translated / error 才用气泡式样的卡片 —— 朴素白/暗底、留白足、行距宽（设计稿 ②）。
-       卡片本身 overflow: visible，让尾巴（::before）能探出边缘不被裁；长译文的滚动放到内层 .scroll。 */
-    .bubble.info {
+
+    .bubble.info,
+    .bubble.notice {
       position: relative;
       background: var(--bg);
       color: var(--color);
       border: var(--border);
-      border-radius: 14px;
+      border-radius: 12px;
       box-shadow: var(--shadow);
-      min-width: 180px;
-      max-width: ${BUBBLE_MAX_WIDTH}px;
-      padding: 13px 16px;
       word-break: break-word;
+    }
+    .bubble.info {
+      min-width: 180px;
+      max-width: min(${BUBBLE_MAX_WIDTH}px, calc(100vw - 16px));
+      padding: 13px 16px;
       user-select: text;
     }
+    .bubble.notice {
+      max-width: min(320px, calc(100vw - 32px));
+      padding: 10px 14px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
     .bubble.info .scroll {
       max-height: 56vh;
       overflow-y: auto;
-      /* 滚到顶/底不要把滚动传给页面，否则会触发 window scroll 把气泡关掉 */
       overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: var(--scroll-thumb) transparent;
     }
-    /* 指向选区的小尾巴：旋转 45° 的方块只露朝外两条边的描边，贴在靠近 anchor 的那条边。
-       方向类（tail-top/bottom + tail-left/right）由 positionHost 按翻转情况加。 */
+
     .bubble.info.tail-top::before,
     .bubble.info.tail-bottom::before {
       content: '';
       position: absolute;
-      width: 12px;
-      height: 12px;
+      width: 10px;
+      height: 10px;
       background: var(--bg);
       transform: rotate(45deg);
     }
-    .bubble.info.tail-top::before { top: -7px; border-left: var(--border); border-top: var(--border); }
-    .bubble.info.tail-bottom::before { bottom: -7px; border-right: var(--border); border-bottom: var(--border); }
-    .bubble.info.tail-left::before { left: 22px; }
-    .bubble.info.tail-right::before { right: 22px; }
+    .bubble.info.tail-top::before { top: -6px; border-left: var(--border); border-top: var(--border); }
+    .bubble.info.tail-bottom::before { bottom: -6px; border-right: var(--border); border-bottom: var(--border); }
+    .bubble.info.tail-left::before { left: 20px; }
+    .bubble.info.tail-right::before { right: 20px; }
+
     .spinner {
       width: 14px;
       height: 14px;
       box-sizing: border-box;
-      border: 2px solid rgba(127, 127, 127, 0.3);
+      border: 2px solid light-dark(rgba(17, 24, 39, 0.16), rgba(255, 255, 255, 0.2));
       border-top-color: var(--color);
       border-radius: 50%;
       animation: tnyl-spin 0.8s linear infinite;
@@ -158,28 +169,38 @@ function ensure(): { host: HTMLDivElement; bubble: HTMLDivElement } {
     @keyframes tnyl-spin {
       to { transform: rotate(360deg); }
     }
+
     .translation {
-      /* 保留译文里的换行，让多段输入分段显示；行距放宽，贴合设计稿"行距宽"。 */
       white-space: pre-wrap;
-      line-height: 1.7;
+      line-height: 1.65;
     }
     .hint {
       margin-top: 8px;
-      font-size: 12px;
-      line-height: 1.5;
+      font-size: 13px;
+      line-height: 1.45;
       color: var(--hint);
     }
     .error { color: var(--error); }
+
+    @media (prefers-reduced-motion: reduce) {
+      .bubble { transition: none; }
+      .bubble.trigger:hover { transform: none; }
+    }
   `;
   shadow.appendChild(style);
 
   const bubble = document.createElement('div');
   bubble.className = 'bubble info';
   bubble.dir = 'auto';
-  // 单一 click 监听器：只在 trigger 态时回调 onClick
+  bubble.addEventListener('mousedown', (event) => {
+    // 点击触发图标时阻止浏览器先清空页面选区
+    if (currentState?.kind === 'trigger') event.preventDefault();
+  });
   bubble.addEventListener('click', () => {
     if (currentState?.kind === 'trigger') {
       currentState.onClick();
+    } else if (currentState?.kind === 'notice') {
+      hide();
     }
   });
   shadow.appendChild(bubble);
@@ -189,58 +210,82 @@ function ensure(): { host: HTMLDivElement; bubble: HTMLDivElement } {
   return { host, bubble };
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
 function renderState(bubble: HTMLDivElement, state: BubbleState): void {
-  // trigger / translating 是紧凑的方块（28x28）；translated / error 是宽气泡
-  const cls = state.kind === 'trigger' ? 'trigger'
-    : state.kind === 'translating' ? 'translating'
-      : 'info';
+  const cls =
+    state.kind === 'trigger'
+      ? 'trigger'
+      : state.kind === 'translating'
+        ? 'translating'
+        : state.kind === 'notice'
+          ? 'notice'
+          : 'info';
   bubble.className = `bubble ${cls}`;
+  bubble.replaceChildren();
 
   switch (state.kind) {
-    case 'trigger':
-      bubble.innerHTML = `<img src="${triggerIconUrl}" alt="翻译选中文本" />`;
+    case 'trigger': {
+      const img = document.createElement('img');
+      img.src = triggerIconUrl;
+      img.alt = '翻译选中文本';
+      bubble.appendChild(img);
       bubble.setAttribute('role', 'button');
       bubble.setAttribute('aria-label', '翻译选中文本');
       return;
-    case 'translating':
+    }
+    case 'translating': {
+      const spinner = document.createElement('div');
+      spinner.className = 'spinner';
+      bubble.appendChild(spinner);
       bubble.removeAttribute('role');
       bubble.setAttribute('aria-label', '翻译中');
-      bubble.innerHTML = '<div class="spinner"></div>';
-      return;
-    case 'translated': {
-      const safeText = escapeHtml(state.text);
-      const hint = state.uncertain
-        ? '<div class="hint">（源语言不确定，按英语翻译）</div>'
-        : '';
-      bubble.removeAttribute('role');
-      bubble.removeAttribute('aria-label');
-      bubble.innerHTML = `<div class="scroll"><div class="translation">${safeText}</div>${hint}</div>`;
       return;
     }
-    case 'error':
+    case 'translated': {
       bubble.removeAttribute('role');
       bubble.removeAttribute('aria-label');
-      bubble.innerHTML = `<div class="scroll"><div class="error">${escapeHtml(state.message)}</div></div>`;
+      const scroll = document.createElement('div');
+      scroll.className = 'scroll';
+      const translation = document.createElement('div');
+      translation.className = 'translation';
+      translation.lang = state.targetLanguage;
+      translation.textContent = state.text;
+      scroll.appendChild(translation);
+      if (state.uncertainLanguage) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = `（源语言不确定，按${getLanguageDisplayName(state.uncertainLanguage)}判断）`;
+        scroll.appendChild(hint);
+      }
+      bubble.appendChild(scroll);
       return;
+    }
+    case 'error': {
+      bubble.removeAttribute('role');
+      bubble.removeAttribute('aria-label');
+      const scroll = document.createElement('div');
+      scroll.className = 'scroll';
+      const err = document.createElement('div');
+      err.className = 'error';
+      err.textContent = state.message;
+      scroll.appendChild(err);
+      bubble.appendChild(scroll);
+      return;
+    }
+    case 'notice': {
+      bubble.setAttribute('role', 'status');
+      bubble.removeAttribute('aria-label');
+      bubble.textContent = state.message;
+      return;
+    }
   }
 }
 
 function positionHost(host: HTMLDivElement, anchor: Anchor): void {
-  // anchor 是 viewport-relative；host 是 absolute（相对页面顶部）。
-  // 用实际渲染宽高定位——好处是 trigger（32px）紧贴鼠标，
-  // 展开成气泡（180-360px）时 anchor 端边对齐（右边不够就向左延展），
-  // 因此用户视觉上感觉是"从触发器位置原地长出气泡"，而不是大幅跳动。
-  const scrollX = window.scrollX;
-  const scrollY = window.scrollY;
+  // 先归零坐标再量尺寸，避免靠右边缘展开宽气泡时被视口挤压导致测量失准
+  host.style.left = '0px';
+  host.style.top = '0px';
+  host.style.right = 'auto';
+
   const hostRect = host.getBoundingClientRect();
   const actualWidth = hostRect.width || 32;
   const actualHeight = hostRect.height || BUBBLE_EST_HEIGHT;
@@ -248,54 +293,68 @@ function positionHost(host: HTMLDivElement, anchor: Anchor): void {
   let flipX = false;
   let flipY = false;
 
-  // 水平：默认放在指针右侧；右边放不下 → 翻到指针左侧（左对齐 anchor 的右边缘）
   let left = anchor.x + GAP_PX;
   const rightLimit = window.innerWidth - VIEWPORT_PADDING;
   if (left + actualWidth > rightLimit) {
     left = anchor.x - actualWidth - GAP_PX;
     flipX = true;
   }
-  // 极端情况（视口极窄）：靠右紧贴边缘
-  if (left < VIEWPORT_PADDING) {
-    left = rightLimit - actualWidth;
-  }
+  left = Math.max(VIEWPORT_PADDING, Math.min(left, rightLimit - actualWidth));
 
-  // 垂直：默认放在指针下方；下方放不下 → 翻到上方
   let top = anchor.y + GAP_PX;
   if (top + actualHeight + VIEWPORT_PADDING > window.innerHeight) {
     top = anchor.y - actualHeight - GAP_PX;
     flipY = true;
   }
-  if (top < VIEWPORT_PADDING) top = VIEWPORT_PADDING;
+  top = Math.max(VIEWPORT_PADDING, top);
 
-  host.style.left = `${left + scrollX}px`;
-  host.style.top = `${top + scrollY}px`;
+  host.style.left = `${left}px`;
+  host.style.top = `${top}px`;
 
-  // 尾巴指向选区：anchor 在气泡哪一侧，尾巴就贴哪条边。
-  // 默认（未翻转）气泡在 anchor 右下 → anchor 在左上 → 尾巴在顶边左侧；翻转时对应切换。
-  // 只有译文/错误气泡（.info）有尾巴；trigger/translating 是小图标，不加。
   if (bubbleEl?.classList.contains('info')) {
     bubbleEl.classList.add(flipY ? 'tail-bottom' : 'tail-top', flipX ? 'tail-right' : 'tail-left');
   }
 }
 
 export function show(state: BubbleState, anchor: Anchor): void {
+  clearNoticeTimer();
   currentState = state;
   const { host, bubble } = ensure();
   renderState(bubble, state);
-  host.style.visibility = 'visible';
-  // 渲染后再定位，便于读取真实高度
+  host.style.setProperty('display', 'block', 'important');
+  if (!host.matches(':popover-open')) host.showPopover();
   positionHost(host, anchor);
 }
 
-export function hide(): void {
-  currentState = null;
-  if (hostEl) hostEl.style.visibility = 'hidden';
+export function showNotice(message: string, durationMs = 2600): void {
+  clearNoticeTimer();
+  currentState = { kind: 'notice', message };
+  const { host, bubble } = ensure();
+  renderState(bubble, currentState);
+  host.style.left = 'auto';
+  host.style.right = '16px';
+  host.style.top = '16px';
+  host.style.setProperty('display', 'block', 'important');
+  if (!host.matches(':popover-open')) host.showPopover();
+  noticeTimer = setTimeout(() => {
+    noticeTimer = null;
+    if (currentState?.kind === 'notice') hide();
+  }, durationMs);
 }
 
-/** 事件是否发生在气泡内部（用于"点击外部关闭"判断） */
+export function hide(): void {
+  clearNoticeTimer();
+  currentState = null;
+  if (!hostEl) return;
+  if (hostEl.matches(':popover-open')) hostEl.hidePopover();
+  hostEl.style.setProperty('display', 'none', 'important');
+}
+
+export function isTriggerShowing(): boolean {
+  return currentState?.kind === 'trigger';
+}
+
 export function isEventInsideBubble(event: Event): boolean {
   if (!hostEl) return false;
-  // closed shadow root 不会暴露内部节点，但 host 一定在 composedPath 里
   return event.composedPath().includes(hostEl);
 }

@@ -28,8 +28,17 @@ Chrome Translator API 不能在 Worker 上下文调用，而 MV3 service worker 
 ### 整页翻译用 `data-tnyl-translated` + pending 节点双防重入
 段落进入视口后立刻给原文加 `data-tnyl-translated` + 在 afterend 插入带 `data-tnyl-pending` 的占位 div——双层防御 IntersectionObserver 在同一段上重复触发。带标记的段落在 page-translator.ts 里 `collectParagraphs(root).filter(...)` 时排除（标记是翻译状态，不进 page-content.ts 的算法模块），SPA 重扫时只翻新内容。pending 显示"翻译中…"（opacity 0.5 + 斜体），翻译完成只替换 `textContent`，不动 DOM 结构，避免布局抖动。
 
-### Closed Shadow DOM 隔离气泡 UI
-气泡用 `attachShadow({ mode: 'closed' })` 包起来。网页 CSS 不污染气泡，气泡的样式也不会泄漏到网页；`mode: 'closed'` 还防止网页通过 JS 访问内部节点。
+### Closed Shadow DOM + `popover="manual"` Top Layer 隔离气泡 UI
+气泡 host 使用 `popover="manual"` 挂到 `document.documentElement`，内部用 `attachShadow({ mode: 'closed' })` 隔离样式。放进浏览器 Top Layer 后不会被页面原生 `<dialog>` / `popover` 压住（纯 `z-index: 2147483647` 压不住 Top Layer），同时以视口为包含块省去 `scrollX/scrollY` 换算；用 `manual` 而非 `auto` 是避免 light-dismiss 误关宿主页面自己的弹窗。
+
+### 译文容器统一标注 BCP-47 `lang` 属性
+划词气泡（`bubble.ts`）和整页译文节点（`page-translator.ts`）均在渲染译文时设置 `el.lang = targetLanguage`。浏览器据此选择正确的 CJK 字形变体（简/繁/日）并改善屏幕阅读器朗读。
+
+### 界面统一采用 `light-dark()` + 高对比工具风重设计
+Popup、Options 与气泡统一使用 `<meta name="color-scheme" content="light dark">` + `:root { color-scheme: light dark }` + `light-dark()`（无需重复写 `@media (prefers-color-scheme: dark)` 整块变量）。重设计去掉了旧版暖米色卡片套娃、装饰性印章和静态徽章，改为高对比冷灰/白/碳黑双色盘、2 套字体与 3 级正文字号，Popup 用双段式 segmented control 切换后端并展示真实就绪状态。
+
+### API Key 单独存 `chrome.storage.local`，其余偏好存 `chrome.storage.sync`
+Chrome 商店审核将 `storage.sync` 视为向 Google 服务器传输数据，API Key 不应随账号同步。`config.ts` 把 `customApiKey` 拆到本机 `storage.local`，其余配置保留 `storage.sync`；不保留旧版兼容迁移代码。
 
 ### 定位以鼠标指针为锚点，按实际尺寸算
 触发器和气泡都以 mouseup 的 clientX/Y 为锚点，右下方 12px 偏移。右边放不下时翻到左侧（右边缘对齐 anchor）。用**实际渲染宽度**算翻转条件——触发器（32px）紧贴鼠标，展开时沿同一侧延展，视觉上是"原地长出气泡"，不会突然跳到屏幕另一侧。
@@ -93,26 +102,26 @@ PNG 直接 `import './trigger-icon.png?inline'` 内联进 JS。代价是 content
 
 ## 范围
 
-### 三后端：Chrome / DeepSeek / 自定义，options 页卡片式互斥选择
-`config.active: 'chrome' | 'deepseek' | 'custom'` 决定 `translate()` 走哪条路径。DeepSeek 的 endpoint 在 `src/config.ts` 写死（`DEEPSEEK_ENDPOINT`；`DEEPSEEK_MODELS` 数组列可选 model，改模型只改这个数组，第一个是默认），但 **system / prompt / 生成参数已从写死常量改成可在 options 编辑的 config 字段**（`deepseekSystem` / `deepseekPromptTemplate` / `deepseekExtraParams`），默认值都在 config.ts 的 `DEFAULT_CONFIG` 一个对象里（也是「恢复默认」的来源）——既给新手一个能直接用的默认，又允许进阶用户调教（含系统提示词）。自定义后端在原有 5 字段基础上加了 `system`。三个后端的配置在 storage 各自独占字段，切后端不丢任何输入；所有字段都在 DOM 里渲染，切后端只调 `.selected`/`.active` class，state 天然 persist。options 用卡片网格替代旧 tab 栏（纯视觉），并在最上方增设「壹 翻译」语言区块。
+### 双后端：Chrome 内置 / 自定义 OpenAI 兼容端点
+`config.active: 'chrome' | 'custom'` 决定 `translate()` 走哪条路径。曾单独内置过 DeepSeek 后端，后移除——任意云端模型（OpenAI / xAI / DeepSeek / OpenRouter 等）与本地服务（llama.cpp 等）统一走「自定义端点」，避免在代码里硬编码特定厂商的模型列表和 endpoint。
+
+### 自定义端点提供「思考控制」参数快选与按模型/风格拆分的提示词预设
+`src/options/prompts.ts` 同时维护 `PARAM_PRESETS`（llama.cpp/Qwen 关思考、GPT-6.2/Grok 低思考、GPT-5/Grok-4.3 无思考、DeepSeek/智谱 关思考、不传）与 `PROMPT_PRESETS`（通用大模型精准/自然意译/技术文档、Hy-MT、Index-Translate）。通用大模型预设采用固定简短 System（利好服务端 Prompt Cache，防误回答问句与话痨）+ `<text>` 隔离原文的 User；Hy-MT 与 Index-Translate 按其官方模型卡保留空 System + 极简 User。所有预设均不设 `temperature` 和 `max_tokens`，全部交由模型默认处理。
 
 ### LLM 后端的 fetch 必须经 background 代理
 content script 直接 fetch 用户配置的 endpoint 受页面 CORS 影响（除非 endpoint 自己返了正确的 `Access-Control-Allow-Origin`，多数本地部署没设）。Service worker fetch 不受 CORS 限制，但需要 `host_permissions`——目前用 `["http://*/*", "https://*/*"]` 覆盖任意 endpoint。消息协议：content → `chrome.runtime.sendMessage({ type: 'tnyl:llm-fetch', url, headers, body })` → background fetch → `sendResponse({ ok, status, data | error })`，MV3 异步响应必须 `return true` 保持 channel。
 
-### DeepSeek 卡片图标是手写 inline SVG，不用外链/字体图标
-避免外链：CSP 风险（manifest V3 img-src 默认收紧）+ 第三方品牌图片版权问题。SVG 直接写在 `src/options/options.html` 的卡片标题里（32x32 viewBox），不再经 JS 常量 + `innerHTML` 注入——图标只有 options 一处用，写在 HTML 里少一层。用品牌主色 `#4D6BFE` 圆底 + 白色波浪线（致意 "deep sea"），不像官方 logo 但传达意象。
-
 ### 扁平旧 schema 的迁移代码已删除
-早期 `getConfig()` 里有一段把扁平字段（`endpoint`/`apiKey`/`model`/...）move 进 `custom` 的一次性迁移。2026-10 清理时核对 git 历史：`config.ts` 首次提交（a2a9275）就已经是嵌套 schema，扁平 schema 从未出现在任何 commit 或打包产物里，只在当时的开发机上存在过，早已迁完——所以整段删掉。`getConfig()` 现在只做 `{ ...DEFAULT_CONFIG, ...stored, custom: { ...DEFAULT_CONFIG.custom, ...stored.custom } }` 的默认值合并：以后新增字段靠它透明升级；真要改字段形状（改名/挪位置）时再写迁移。
+早期 `getConfig()` 里有一段把扁平字段（`endpoint`/`apiKey`/`model`/...）move 进 `custom` 的一次性迁移。2026-10 清理时核对 git 历史：`config.ts` 首次提交（a2a9275）就已经是嵌套 schema，扁平 schema 从未出现在任何 commit 或打包产物里，只在当时的开发机上存在过，早已迁完——所以整段删掉。`getConfig()` 现在只做默认值合并：以后新增字段靠它透明升级；真要改字段形状（改名/挪位置）时再写迁移。
 
 ### Prompt 模板用 `{target_lang}` / `{source_text}` 占位符（单括号，故意不改双括号）
-DeepSeek 默认模板是 Hy-MT2 推荐格式：`将以下文本翻译为 {target_lang}，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}`；自定义端点默认模板是 `请将以下文本翻译为{target_lang}，直接输出翻译结果，不要进行任何解释。\n\n{source_text}`（2026-10 用户给的截图里写的是 `{target-language}` / `{source-text}`，文案照搬、占位符按本条约定归一成渲染器认识的名字，否则原文根本不会被代入）。渲染用 `replaceAll`，不做转义——LLM 自身能处理特殊字符，用户填的模板我们尊重。Options 页面保存时如果模板缺占位符给软警告（仍允许保存）。一份 UI 设计稿把占位符画成 `{{text}}`/`{{target_lang}}`/`{{source_lang}}`（双括号 + 重命名 + 新增），**有意不采纳**：那只是设计稿的「样子」，改渲染会让所有用户已存的单括号模板失效（占位符不再被替换，译文里冒出裸 `{source_text}`），收益不抵破坏。`src/options/prompts.ts` 的预设文案也沿用单括号。
+自定义端点默认模板是 `请将以下文本翻译为{target_lang}，直接输出翻译结果，不要进行任何解释。\n\n{source_text}`。渲染用 `replaceAll`，不做转义——LLM 自身能处理特殊字符，用户填的模板我们尊重。Options 页面保存时如果模板缺占位符给软警告（仍允许保存）。单括号格式保持不变，避免破坏已有用户配置。`src/options/prompts.ts` 的预设文案也沿用单括号。
 
 ### System / User 双段 prompt：system 可选，空则退回单条 user
-`renderPrompt` 之外，`translateViaLlm` 在 `config.system` 非空时多发一条 `{role:'system'}`（同样走 renderPrompt，里面也能用占位符）；空 system 时只发一条 user。两个 LLM 后端的默认 system 都是空（自定义端点曾默认一条"保留专有名词原文"的 system，2026-10 按用户要求清空）。已存过配置的用户不受默认值变化影响——`getConfig` 只给缺失的字段补默认。
+`renderPrompt` 之外，`translateViaLlm` 在 `config.system` 非空时多发一条 `{role:'system'}`（同样走 renderPrompt，里面也能用占位符）；空 system 时只发一条 user。默认 system 为空，由用户在需要时手写或选用预设。
 
-### 自定义端点默认参数：`temperature 0` + 关 thinking，不设 `max_tokens`
-`DEFAULT_CONFIG.custom.extraParams` 默认 `{"temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}`，取自用户在用的 Index-Translate 模型卡（贪心解码、关思考）；默认 User 模板也是该模型卡的格式。`chat_template_kwargs` 是 llama.cpp server 的请求级字段（实测本地 server 接受），不是 OpenAI 标准——端点换成会拒绝未知字段的服务时要在 options 里删掉。不设 `max_tokens`，用服务端默认（llama.cpp 默认不限生成长度）。历史：早期照搬 Hy-MT2 模型卡示例的 `max_tokens: 128`，整页翻译长段落被截断，先后提到 1024、4096，2026-10 去掉；教训保留——若要填 `max_tokens`，同一份配置也供整页翻译，别给小了。DeepSeek 分支有自己的调优（`max_tokens 1024` + `thinking` 关），不受影响。
+### 自定义端点默认参数：仅关 thinking，不设 `temperature` 与 `max_tokens`
+`DEFAULT_CONFIG.custom.extraParams` 默认 `{"chat_template_kwargs": {"enable_thinking": false}}`（llama.cpp / Qwen 等本地推理服务的请求级关思考开关；若换用不接受未知字段的云端接口可在 options 里改写或留空）。去掉 `temperature` 是因为新一代推理模型（如 GPT-6.2）不再支持采样温度参数、传入反而报 400，且非推理模型使用服务端默认即可；不设 `max_tokens` 是因为同一份配置同时用于划词与整页长段翻译，过小会导致译文截断。
 
 ### 自定义端点默认指向本地 llama.cpp，UI 去掉 Ollama 字样
 `DEFAULT_CONFIG.custom.endpoint` 默认 `http://127.0.0.1:8080/v1/chat/completions`（llama.cpp server 默认地址），新装即填好，本地起了服务就能直接用。options 文案与占位符里原先的 "Ollama" 提示、`11434` 端口、`qwen2.5:7b` 这类 ollama tag 写法全部移除（按用户要求弃用 Ollama），示例统一改成 llama.cpp 的 `8080` 与 `Qwen3-8B` 这类裸模型名。
@@ -130,7 +139,7 @@ DeepSeek 默认模板是 Hy-MT2 推荐格式：`将以下文本翻译为 {target
 LanguageDetector 对短文本置信度低或返回 `und`。直接按英语兜底，气泡里加"（源语言不确定，按英语翻译）"小提示。比直接报错有用。
 
 ### LanguageDetector 不可用时用启发式兜底（让 LLM 后端脱离 Chrome 内置 AI）
-`detectLanguage()` 的唯一用途是 `pickTargetLanguage()` 二选一（译中 / 译英）。旧实现直接引用全局 `LanguageDetector`，浏览器没有 Chrome 内置 AI 时会抛 `ReferenceError`——DeepSeek/custom 这条本该独立于 Chrome 的后端路径反而走不通。改成 `typeof LanguageDetector === 'undefined'` 时走启发式（`translate/chrome.ts` 的 `detectLanguage` 开头）：含汉字按 `zh`、否则按 `en`，`uncertain: true`。粗略但够二选一；精确检测本来就依赖那个缺席的 API。Chrome 后端在 138+ 上行为不变（API 存在仍走 `LanguageDetector`）。
+`detectLanguage()` 的唯一用途是 `pickTargetLanguage()` 二选一（译中 / 译英）。旧实现直接引用全局 `LanguageDetector`，浏览器没有 Chrome 内置 AI 时会抛 `ReferenceError`——自定义端点这条本该独立于 Chrome 的后端路径反而走不通。改成 `typeof LanguageDetector === 'undefined'` 时走启发式（`translate/chrome.ts` 的 `detectLanguage` 开头）：含汉字按 `zh`、否则按 `en`，`uncertain: true`。粗略但够二选一；精确检测本来就依赖那个缺席的 API。Chrome 后端在 138+ 上行为不变（API 存在仍走 `LanguageDetector`）。
 
 ### 无总长度限制，只有 60s 单次创建超时
 没有总文本长度上限。多段翻译靠换行切分逐段处理。`Translator.create()` 加 60s 超时（某些不支持的语言对会让 create 永远 hang）。

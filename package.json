@@ -3,12 +3,13 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "选中网页文字，自动翻译为中文（基于 Chrome 内置 Translator API）",
+  "description": "划词与整页双语翻译扩展（支持浏览器内置离线翻译与自定义 OpenAI 兼容端点）",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "pack": "bun run build && cd dist && zip -r ../u-deaf-translate.zip .",
+    "test": "bun test tests",
+    "pack": "bun run build && rm -f u-deaf-translate.zip && cd dist && zip -r ../u-deaf-translate.zip . -x '*.DS_Store' '*.map'",
     "eval": "bun eval/eval.ts"
   },
   "devDependencies": {
