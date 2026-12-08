@@ -252,6 +252,11 @@
 - **真相：** YouTube 自动生成字幕（ASR）的 2 行滚动窗口依赖测量容器内文本行高（`offsetHeight`）决定何时淘汰旧行。给 `.ytp-caption-window-container` 设 `display: none` 会使测量高度恒为 0，播放器误以为没超行而持续往 DOM 堆叠历史字幕；一取消隐藏便全量露出。
 - **修复：** `src/content/youtube.ts` 改用 `opacity: 0 !important; visibility: hidden !important; pointer-events: none !important;` 保留排版布局同时隐藏显示。已由 `tests/youtube.test.ts` 回归锁定。
 
+### YouTube ASR `json3` 单个 event 中间藏着句末标点，直接整 event 拼接会把前后两句硬粘在一起
+- **现象：** 画面出现 `"It is kind of interesting. So I I suppose the package was developed for"` 后接 `"the Google needs, right? And at Google,"`——每条字幕都带着上一句的尾巴和下一句的开头，半句截断非常难读。
+- **真相：** YouTube ASR 的每个 `event` 是按滚动行宽切分的，句号/问号往往落在 `event.segs` 中间而非末尾；旧解析器先把整个 `event.segs` 拼成一条字符串再判断句尾标点，完全错过了事件内部的句末边界，导致两句话粘连并在长度上限处拦腰切断。
+- **修复：** `src/content/youtube.ts` 的 `parseJson3Raw()` 在 ASR 轨道下利用每个词自带的 `tOffsetMs` 在句末标点（`.!?。！？…`，跳过 `Dr.`/`Mr.` 等常见缩写）处按词级时间戳精确切分，再交由 `mergeAsrRaw()` 重组为从大写开头到句号结尾的完整整句。已由 `tests/youtube.test.ts` 回归锁定。
+
 ## 浏览器限制（无解 / 设计绕过）
 
 ### Chrome 内置 PDF viewer 内 content script 不注入

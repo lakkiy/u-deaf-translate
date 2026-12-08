@@ -157,7 +157,7 @@ LanguageDetector 对短文本置信度低或返回 `und`。直接按英语兜底
 SPA 切路由后不自动翻译新页面：监听 `currententrychange` 只做清场（清掉上一页残留的译文，见 pitfalls），新页面要再次右键触发。自动续翻需要 MutationObserver 盯内容替换，等用户反馈再考虑。
 
 ### YouTube 字幕翻译收口在单文件 `src/content/youtube.ts`，靠 `PerformanceObserver` 捕获 `timedtext`
-不拆 `world: "MAIN"` 脚本（CRXJS 对含 import 的 MAIN world 脚本会生成相对路径动态 loader 导致在目标站点 404，且无需引入 `scripting` 权限或 `postMessage` 桥）：在 `manifest.json` 注册仅匹配 `https://www.youtube.com/*`、`run_at: document_start` 的隔离世界脚本，利用与页面共享的 `PerformanceObserver({ type: 'resource', buffered: true })` 被动记录播放器自己发出的同源 `/api/timedtext` URL（自带有效 `pot` token 与签名）。仅在常规播放页 `/watch` 的 `#movie_player` 控制栏挂载手动开关（不自动翻译、不支持 Shorts、切视频自动重置），开启后同源拉取字幕、解析 `json3`/XML 并合并 ASR 碎片，按当前播放进度向后 60 秒滑动窗口预翻译（复用现有 `translate()`，并发 3），并在播放器容器内自绘双语字幕层以兼容全屏。
+不拆 `world: "MAIN"` 脚本（CRXJS 对含 import 的 MAIN world 脚本会生成相对路径动态 loader 导致在目标站点 404，且无需引入 `scripting` 权限或 `postMessage` 桥）：在 `manifest.json` 注册仅匹配 `https://www.youtube.com/*`、`run_at: document_start` 的隔离世界脚本，利用与页面共享的 `PerformanceObserver({ type: 'resource', buffered: true })` 被动记录播放器自己发出的同源 `/api/timedtext` URL（自带有效 `pot` token 与签名）。仅在常规播放页 `/watch` 的 `#movie_player` 控制栏挂载手动按钮（不自动翻译、不支持 Shorts、切视频自动重置），在 `#movie_player` 下直接挂载无裁切的 YouTube 风格悬停提示（不设原生 `title`）与点击选项菜单（双语字幕 / 仅显示译文 / 关闭，模式间切换复用已译缓存）。开启后同源拉取字幕、解析 `json3`/XML——对 ASR 轨道按词级 `tOffsetMs` 在句末标点（`.!?。！？…`，跳过常见缩写）处精确拆开并重组为完整整句（无标点长流按子句连接词与停顿软切，同时保留多段对白与 `>>` 说话人分隔）；按当前播放进度向后 60 秒滑动窗口预翻译（自定义 LLM 后端自动启用上下文批量翻译：每次最多 5 条连续字幕 + 2 条前文只读语境，并发 2，若专用单句模型如 Hy-MT 未按 `[1]..[N]` 编号输出则无缝退回逐条 `translate()`；Chrome 内置后端走单条并发 3）；播放器容器内仅展示单个电影字幕样式框（译文在上、原文在下，句间 ≤1.5s 短停顿留驻防闪黑，多段对白按段各自配对分开）以兼容全屏。
 
 ## 错误处理
 

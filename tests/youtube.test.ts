@@ -12,13 +12,17 @@ const { window: domWindow, document: domDocument } = parseHTML(
 (globalThis as Record<string, unknown>).MutationObserver = domWindow.MutationObserver;
 
 const {
+  buildBatchPrompt,
   createYouTubeSubtitleController,
   findActiveCueIndex,
+  findDisplayCueIndex,
   getVideoId,
   isWatchUrl,
   normalizeTrackLang,
+  parseBatchTranslation,
   parseTimedtext,
   parseTimedtextUrl,
+  splitCueSegments,
 } = await import('../src/content/youtube');
 
 const { DEFAULT_CONFIG } = await import('../src/config');
@@ -122,8 +126,8 @@ describe('YouTube 字幕解析与断句合并', () => {
         { tStartMs: 1000, aAppend: 1, segs: [{ utf8: '\n' }] },
         { tStartMs: 1100, dDurationMs: 4000, segs: [{ utf8: 'my channel.' }] },
         { tStartMs: 2200, dDurationMs: 4000, segs: [{ utf8: 'Today we build' }] },
-        // 停顿超过 1200ms 应断开成新句
-        { tStartMs: 6500, dDurationMs: 3000, segs: [{ utf8: 'a translator' }] },
+        // 停顿超过 2000ms 应断开成新句
+        { tStartMs: 9000, dDurationMs: 3000, segs: [{ utf8: 'a translator' }] },
       ],
     });
     const cues = parseTimedtext(json3, true);
@@ -133,6 +137,54 @@ describe('YouTube 字幕解析与断句合并', () => {
     expect(cues[2]?.text).toBe('a translator');
     expect(cues[0]!.endMs).toBeLessThanOrEqual(cues[1]!.startMs);
     expect(cues[1]!.endMs).toBeLessThanOrEqual(cues[2]!.startMs);
+  });
+
+  test('ASR 词级句末切分：同一事件中句号/问号后的下一句按 tOffsetMs 拆开，重组完整整句且不误切缩写', () => {
+    const json3 = JSON.stringify({
+      events: [
+        {
+          tStartMs: 1000,
+          dDurationMs: 4000,
+          segs: [
+            { utf8: 'It is kind of' },
+            { utf8: ' interesting.', tOffsetMs: 900 },
+            { utf8: ' So', tOffsetMs: 1600 },
+            { utf8: ' I', tOffsetMs: 1900 },
+          ],
+        },
+        {
+          tStartMs: 3200,
+          dDurationMs: 3800,
+          segs: [{ utf8: 'I suppose the package was developed for' }],
+        },
+        {
+          tStartMs: 5600,
+          dDurationMs: 4000,
+          segs: [
+            { utf8: 'the Google needs,' },
+            { utf8: ' right?', tOffsetMs: 700 },
+            { utf8: ' And', tOffsetMs: 1500 },
+            { utf8: ' at Google,', tOffsetMs: 1900 },
+          ],
+        },
+        {
+          tStartMs: 7800,
+          dDurationMs: 3000,
+          segs: [{ utf8: "Dr. Smith doesn't have that use case." }],
+        },
+      ],
+    });
+
+    const cues = parseTimedtext(json3, true);
+    expect(cues.map((c) => c.text)).toEqual([
+      'It is kind of interesting.',
+      'So I I suppose the package was developed for the Google needs, right?',
+      "And at Google, Dr. Smith doesn't have that use case.",
+    ]);
+    expect(cues[0]!.endMs).toBe(2600);
+    expect(cues[1]!.startMs).toBe(2600);
+    expect(cues[1]!.endMs).toBe(7100);
+    expect(cues[2]!.startMs).toBe(7100);
   });
 
   test('ASR 中日韩碎片拼接不插入多余空格', () => {
@@ -159,6 +211,54 @@ describe('YouTube 字幕解析与断句合并', () => {
     ]);
   });
 
+  test('多段对白与说话人切换保留段落分隔，普通单句折行仍合并为一句', () => {
+    const manualDialogue = JSON.stringify({
+      events: [
+        { tStartMs: 1000, dDurationMs: 3000, segs: [{ utf8: '- Are you ready?\n- Yes, I am.' }] },
+        { tStartMs: 4000, dDurationMs: 3000, segs: [{ utf8: 'First sentence.\nSecond sentence.' }] },
+        { tStartMs: 7000, dDurationMs: 3000, segs: [{ utf8: 'I went to the store\nto buy milk.' }] },
+      ],
+    });
+    const cues = parseTimedtext(manualDialogue, false);
+    expect(cues).toEqual([
+      { startMs: 1000, endMs: 4000, text: '- Are you ready?\n- Yes, I am.' },
+      { startMs: 4000, endMs: 7000, text: 'First sentence.\nSecond sentence.' },
+      { startMs: 7000, endMs: 10000, text: 'I went to the store to buy milk.' },
+    ]);
+    expect(splitCueSegments(cues[0]!.text)).toEqual(['- Are you ready?', '- Yes, I am.']);
+
+    const asrSpeakers = JSON.stringify({
+      events: [
+        { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: '>> First speaker talking' }] },
+        { tStartMs: 1500, dDurationMs: 3000, segs: [{ utf8: '>> Second speaker replies' }] },
+      ],
+    });
+    const asrCues = parseTimedtext(asrSpeakers, true);
+    expect(asrCues.map((c) => c.text)).toEqual([
+      '>> First speaker talking',
+      '>> Second speaker replies',
+    ]);
+  });
+
+  test('ASR 合并按拼接后总长度与子句边界限制（避免无标点超长块）', () => {
+    const json3 = JSON.stringify({
+      events: [
+        {
+          tStartMs: 0,
+          dDurationMs: 3500,
+          segs: [{ utf8: 'This is a fairly long first clause without any period at all in the stream' }],
+        },
+        {
+          tStartMs: 2500,
+          dDurationMs: 3500,
+          segs: [{ utf8: 'and this second clause starts with a conjunction pushing past soft limit' }],
+        },
+      ],
+    });
+    const cues = parseTimedtext(json3, true);
+    expect(cues).toHaveLength(2);
+  });
+
   test('findActiveCueIndex 二分查找边界精确（左闭右开 [startMs, endMs)）', () => {
     const cues = [
       { startMs: 1000, endMs: 3000, text: 'A' },
@@ -171,6 +271,34 @@ describe('YouTube 字幕解析与断句合并', () => {
     expect(findActiveCueIndex(cues, 3500)).toBe(-1);
     expect(findActiveCueIndex(cues, 4000)).toBe(1);
     expect(findActiveCueIndex(cues, 6000)).toBe(-1);
+  });
+
+  test('findDisplayCueIndex 支持句间短停顿留驻（<=1500ms），超过则隐藏', () => {
+    const cues = [
+      { startMs: 0, endMs: 3000, text: 'First sentence.' },
+      { startMs: 5500, endMs: 8500, text: 'Second sentence.' },
+    ];
+    expect(findDisplayCueIndex(cues, 1500)).toBe(0);
+    // 句间短停顿（3000~4500ms）保留当前句不闪黑
+    expect(findDisplayCueIndex(cues, 4200)).toBe(0);
+    // 超过 1500ms 静默隐藏
+    expect(findDisplayCueIndex(cues, 4600)).toBe(-1);
+    expect(findDisplayCueIndex(cues, 6000)).toBe(1);
+  });
+
+  test('批量上下文翻译 Prompt 构造与严格编号解析（容忍代码围栏，拒绝缺号/错号）', () => {
+    const prompt = buildBatchPrompt(['hello', 'world'], ['prev line']);
+    expect(prompt).toContain('前文参考');
+    expect(prompt).toContain('- prev line');
+    expect(prompt).toContain('[1] hello');
+    expect(prompt).toContain('[2] world');
+
+    expect(parseBatchTranslation('```\n[1] 你好\n[2] 世界\n```', 2)).toEqual(['你好', '世界']);
+    expect(parseBatchTranslation('【1】你好\n【2】世界', 2)).toEqual(['你好', '世界']);
+    // 缺号、多号、纯文本均返回 null 以触发安全回退
+    expect(parseBatchTranslation('[1] 你好', 2)).toBeNull();
+    expect(parseBatchTranslation('[1] 你好\n[3] 世界', 2)).toBeNull();
+    expect(parseBatchTranslation('你好世界', 2)).toBeNull();
   });
 });
 
@@ -212,23 +340,56 @@ describe('YouTube 播放器双语字幕控制器回归测试', () => {
     expect(translatedCalls).toHaveLength(0);
     expect(ctrl.isEnabled()).toBe(false);
 
-    // 手动点击开关
+    // 手动点击按钮打开选项菜单，悬停时展示 YouTube 风格提示且无原生 title
     const btn = domDocument.getElementById('tnyl-yt-toggle') as HTMLButtonElement;
     expect(btn).toBeTruthy();
+    expect(btn.getAttribute('title')).toBeNull();
+
+    btn.dispatchEvent(new domWindow.Event('mouseenter'));
+    const tooltip = domDocument.getElementById('tnyl-yt-tooltip') as HTMLDivElement;
+    expect(tooltip).toBeTruthy();
+    expect(tooltip.hidden).toBe(false);
+    expect(tooltip.textContent).toBe('字幕翻译');
+
     btn.click();
+    expect(ctrl.isMenuOpen()).toBe(true);
+    expect(tooltip.hidden).toBe(true);
+    const menu = domDocument.getElementById('tnyl-yt-menu') as HTMLDivElement;
+    expect(menu.hidden).toBe(false);
+
+    // 选择「双语字幕」
+    const bilingualItem = menu.querySelector<HTMLButtonElement>('[data-mode="bilingual"]');
+    expect(bilingualItem).toBeTruthy();
+    bilingualItem!.click();
     await flushMicrotasks();
 
+    expect(ctrl.isMenuOpen()).toBe(false);
     expect(ctrl.isEnabled()).toBe(true);
+    expect(ctrl.getDisplayMode()).toBe('bilingual');
     expect(fetchCount).toBe(1);
     expect(player.classList.contains('tnyl-yt-active')).toBe(true);
     expect(translatedCalls).toContain('en:Hello world');
 
+    // 电影字幕排版：译文在上，原文在下
     const overlay = domDocument.getElementById('tnyl-yt-overlay') as HTMLDivElement;
     expect(overlay.hidden).toBe(false);
-    expect(overlay.querySelector('.tnyl-yt-orig')?.textContent).toBe('Hello world');
-    const transEl = overlay.querySelector('.tnyl-yt-trans') as HTMLElement;
+    const box = overlay.querySelector('.tnyl-yt-box') as HTMLElement;
+    expect(box.children[0]?.className).toBe('tnyl-yt-trans');
+    expect(box.children[1]?.className).toBe('tnyl-yt-orig');
+    const transEl = box.children[0] as HTMLElement;
     expect(transEl.textContent).toBe('译:Hello world');
     expect(transEl.lang).toBe('zh-Hans');
+    expect(box.children[1]?.textContent).toBe('Hello world');
+
+    // 切到「仅显示译文」：不重拉也不重翻，只显示译文
+    btn.click();
+    const translatedOnlyItem = menu.querySelector<HTMLButtonElement>('[data-mode="translated-only"]');
+    expect(translatedOnlyItem).toBeTruthy();
+    translatedOnlyItem!.click();
+    expect(ctrl.getDisplayMode()).toBe('translated-only');
+    expect(fetchCount).toBe(1);
+    expect(overlay.querySelector('.tnyl-yt-orig')).toBeNull();
+    expect(overlay.querySelector('.tnyl-yt-trans')?.textContent).toBe('译:Hello world');
 
     // 播放到广告期间隐藏译文层，避免把主视频字幕叠在广告上
     player.classList.add('ad-showing');
@@ -241,7 +402,92 @@ describe('YouTube 播放器双语字幕控制器回归测试', () => {
     setHref('https://www.youtube.com/watch?v=vidB');
     ctrl.handleNavigation();
     expect(ctrl.isEnabled()).toBe(false);
+    expect(ctrl.getDisplayMode()).toBe('off');
     expect(player.classList.contains('tnyl-yt-active')).toBe(false);
+
+    ctrl.destroy();
+  });
+
+  test('多段落字幕按段落分别配对渲染（每段译文在上、原文在下，不再堆成上两段英文下两段中文）', async () => {
+    mountFakeWatchDom({ ccPressed: true });
+    const json3 = JSON.stringify({
+      events: [
+        { tStartMs: 0, dDurationMs: 4000, segs: [{ utf8: 'First paragraph.' }] },
+        { tStartMs: 0, dDurationMs: 4000, segs: [{ utf8: 'Second paragraph.' }] },
+      ],
+    });
+
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => DEFAULT_CONFIG,
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      translateFn: async (text) => ({ text: `中:${text}`, targetLanguage: 'zh-Hans' }),
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    await ctrl.enable('bilingual');
+    await flushMicrotasks();
+
+    const overlay = domDocument.getElementById('tnyl-yt-overlay') as HTMLDivElement;
+    const boxes = overlay.querySelectorAll('.tnyl-yt-box');
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0]!.children[0]?.textContent).toBe('中:First paragraph.');
+    expect(boxes[0]!.children[1]?.textContent).toBe('First paragraph.');
+    expect(boxes[1]!.children[0]?.textContent).toBe('中:Second paragraph.');
+    expect(boxes[1]!.children[1]?.textContent).toBe('Second paragraph.');
+
+    // 切到仅显示译文时仍保持两段分开
+    await ctrl.setMode('translated-only');
+    const onlyBoxes = overlay.querySelectorAll('.tnyl-yt-box');
+    expect(onlyBoxes).toHaveLength(2);
+    expect(onlyBoxes[0]!.children).toHaveLength(1);
+    expect(onlyBoxes[0]!.children[0]?.textContent).toBe('中:First paragraph.');
+    expect(onlyBoxes[1]!.children[0]?.textContent).toBe('中:Second paragraph.');
+
+    ctrl.destroy();
+  });
+
+  test('菜单支持点击外部与按 Escape 关闭，并可在菜单内关闭翻译', async () => {
+    const { player } = mountFakeWatchDom({ ccPressed: true });
+    const json3 = JSON.stringify({
+      events: [{ tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: 'Hello' }] }],
+    });
+
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => DEFAULT_CONFIG,
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      translateFn: async (text) => ({ text: `译:${text}`, targetLanguage: 'zh-Hans' }),
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    const btn = domDocument.getElementById('tnyl-yt-toggle') as HTMLButtonElement;
+
+    // 打开菜单 → 点击播放器外部空白区域关闭
+    btn.click();
+    expect(ctrl.isMenuOpen()).toBe(true);
+    player.dispatchEvent(new domWindow.Event('mousedown', { bubbles: true }));
+    expect(ctrl.isMenuOpen()).toBe(false);
+
+    // 打开菜单 → 按 Escape 关闭
+    btn.click();
+    expect(ctrl.isMenuOpen()).toBe(true);
+    const escEvent = Object.assign(new domWindow.Event('keydown', { bubbles: true }), { key: 'Escape' });
+    domDocument.dispatchEvent(escEvent);
+    expect(ctrl.isMenuOpen()).toBe(false);
+
+    // 打开菜单开启仅译文，再通过菜单「关闭」还原
+    btn.click();
+    const menu = domDocument.getElementById('tnyl-yt-menu') as HTMLDivElement;
+    menu.querySelector<HTMLButtonElement>('[data-mode="translated-only"]')!.click();
+    await flushMicrotasks();
+    expect(ctrl.isEnabled()).toBe(true);
+    expect(btn.getAttribute('data-active')).toBe('true');
+
+    btn.click();
+    menu.querySelector<HTMLButtonElement>('[data-mode="off"]')!.click();
+    expect(ctrl.isEnabled()).toBe(false);
+    expect(btn.getAttribute('data-active')).toBe('false');
 
     ctrl.destroy();
   });
@@ -345,6 +591,91 @@ describe('YouTube 播放器双语字幕控制器回归测试', () => {
     const toggleBtn = domDocument.getElementById('tnyl-yt-toggle');
     expect(toggleBtn).toBeTruthy();
     expect(ccBtn.nextElementSibling).toBe(toggleBtn);
+    ctrl.destroy();
+  });
+
+  test('自定义 LLM 批量上下文翻译：携带前文语境一次翻译多条，画面仅展示单个中英字幕框', async () => {
+    const { video } = mountFakeWatchDom({ ccPressed: true });
+    video.currentTime = 3.5;
+
+    const json3 = JSON.stringify({
+      events: [
+        { tStartMs: 0, dDurationMs: 2800, segs: [{ utf8: 'First complete sentence.' }] },
+        { tStartMs: 3000, dDurationMs: 3000, segs: [{ utf8: 'Second complete sentence.' }] },
+        { tStartMs: 6200, dDurationMs: 3000, segs: [{ utf8: 'Third complete sentence.' }] },
+      ],
+    });
+
+    const batchCalls: Array<{ items: string[]; contextBefore: string[] }> = [];
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => ({ ...DEFAULT_CONFIG, active: 'custom' }),
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      translateBatchFn: async (items, contextBefore) => {
+        batchCalls.push({ items, contextBefore });
+        return {
+          items: items.map((s) => `批译:${s}`),
+          targetLanguage: 'zh-Hans',
+        };
+      },
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    await ctrl.enable('bilingual');
+    await flushMicrotasks();
+
+    // 播放点在 3.5s（第 2 句），第 1 句作为前文语境传入，第 2、3 句一次批量翻译
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]!.contextBefore).toEqual(['First complete sentence.']);
+    expect(batchCalls[0]!.items).toEqual(['Second complete sentence.', 'Third complete sentence.']);
+
+    // 画面只显示 1 个字幕框（当前句），不再叠加两个中英字幕框
+    const overlay = domDocument.getElementById('tnyl-yt-overlay') as HTMLDivElement;
+    const boxes = overlay.querySelectorAll('.tnyl-yt-box');
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0]!.querySelector('.tnyl-yt-trans')?.textContent).toBe(
+      '批译:Second complete sentence.',
+    );
+    expect(boxes[0]!.querySelector('.tnyl-yt-orig')?.textContent).toBe(
+      'Second complete sentence.',
+    );
+
+    ctrl.destroy();
+  });
+
+  test('批量翻译格式不匹配（如 Hy-MT 单句模型）时自动无缝退回逐条翻译，不报错', async () => {
+    mountFakeWatchDom({ ccPressed: true });
+    const json3 = JSON.stringify({
+      events: [
+        { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: 'Hello there' }] },
+        { tStartMs: 3200, dDurationMs: 3000, segs: [{ utf8: 'General Kenobi' }] },
+      ],
+    });
+
+    let batchAttempts = 0;
+    const singleCalls: string[] = [];
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => ({ ...DEFAULT_CONFIG, active: 'custom' }),
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      translateBatchFn: async () => {
+        batchAttempts++;
+        return null;
+      },
+      translateFn: async (text) => {
+        singleCalls.push(text);
+        return { text: `单译:${text}`, targetLanguage: 'zh-Hans' };
+      },
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    await ctrl.enable('bilingual');
+    await flushMicrotasks();
+
+    expect(batchAttempts).toBe(1);
+    expect(singleCalls).toEqual(['Hello there', 'General Kenobi']);
+    const overlay = domDocument.getElementById('tnyl-yt-overlay') as HTMLDivElement;
+    expect(overlay.querySelector('.tnyl-yt-trans')?.textContent).toBe('单译:Hello there');
     ctrl.destroy();
   });
 });

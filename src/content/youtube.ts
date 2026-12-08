@@ -1,4 +1,6 @@
 import { getConfig } from '../config';
+import { pickTargetLanguage } from '../languages';
+import { translateViaLlm } from '../translate/llm';
 import { resolveSourceLanguage, translate } from '../translate/translate';
 
 export interface SubtitleCue {
@@ -14,6 +16,8 @@ export interface TrackCapture {
   isAsr: boolean;
 }
 
+export type SubtitleDisplayMode = 'off' | 'bilingual' | 'translated-only';
+
 interface RawCue {
   startMs: number;
   endMs: number;
@@ -22,7 +26,7 @@ interface RawCue {
 }
 
 interface TranslatedEntry {
-  text: string;
+  segments: string[];
   targetLanguage: string;
   error?: boolean;
 }
@@ -45,22 +49,50 @@ interface Json3Payload {
 
 const STYLE_ID = 'tnyl-yt-style';
 const BUTTON_ID = 'tnyl-yt-toggle';
+const TOOLTIP_ID = 'tnyl-yt-tooltip';
+const MENU_ID = 'tnyl-yt-menu';
 const OVERLAY_ID = 'tnyl-yt-overlay';
 const ACTIVE_PLAYER_CLASS = 'tnyl-yt-active';
 
 const LOOKAHEAD_MS = 60_000;
 const MAX_CONCURRENT = 3;
+const MAX_CONCURRENT_BATCHES = 2;
+const BATCH_MAX_CUES = 5;
+const BATCH_MAX_CHARS = 750;
+const BATCH_CONTEXT_CUES = 2;
+const BATCH_CONTEXT_MAX_GAP_MS = 10_000;
 const TRACK_WAIT_TIMEOUT_MS = 5_000;
 const MAX_CACHED_TRACKS = 20;
-const ASR_MAX_GAP_MS = 1_200;
-const ASR_MAX_DURATION_MS = 7_000;
-const ASR_MAX_CHARS = 100;
-const ASR_MAX_CJK_CHARS = 45;
+const ASR_MAX_GAP_MS = 2_000;
+const ASR_SOFT_GAP_MS = 500;
+const ASR_SOFT_DURATION_MS = 7_000;
+const ASR_HARD_DURATION_MS = 10_000;
+const ASR_SOFT_CHARS = 115;
+const ASR_HARD_CHARS = 160;
+const ASR_SOFT_CJK_CHARS = 46;
+const ASR_HARD_CJK_CHARS = 68;
+const CUE_LINGER_MS = 1_500;
 const NOTICE_DURATION_MS = 3_500;
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 const SENTENCE_END_RE = /[.!?。！？…]$/;
+const ABBREV_END_RE =
+  /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|eg|ie|e\.g|i\.e|No|Fig|Inc|Ltd|Co|U\.S|U\.K)\.$/i;
+const CLAUSE_END_RE = /[,;:，；：]$/;
+const SPEAKER_START_RE = /^(?:>>|[-–—]\s|♪|\[)/;
+const CLAUSE_START_RE =
+  /^(?:and|but|so|because|or|if|when|while|then|which|that|however|actually|basically)\b/i;
+const DANGLING_END_RE =
+  /\b(?:a|an|the|to|of|in|on|at|for|with|from|by|as|is|are|was|were|be|been|being|this|that|these|those|my|your|our|their|its|not|very|just|some|any|no|every|each|all|both|if|and|or|but|because|when|while|so|into|onto|about|like)$/i;
 const NO_SPACE_BEFORE_RE = /^[,.;:!?'"’”)\]}、，。！？；：]/;
+
+const SUBTITLE_BATCH_SYSTEM_PROMPT =
+  '你是专业视频字幕翻译专家。请结合完整上下文，将用户提供的编号字幕逐条自然地翻译为{target_lang}。\n' +
+  '规则：\n' +
+  '1. 严格按 [1]、[2]、… 的编号逐条输出，每条占一行，条数和编号必须与输入完全一致。\n' +
+  '2. 仅输出编号和对应译文，不要解释、不要加引号、不要合并或跳过条目。\n' +
+  '3. 若一句话被停顿拆成相邻多条，请按整体语义连贯翻译，并在对应编号位置自然衔接，避免孤立直译造成的生硬割裂。\n' +
+  '4. 如果输入中包含「前文参考」，仅用于理解语境和指代，切勿输出前文参考的译文。';
 
 const LEGACY_LANG_MAP: Record<string, string> = {
   iw: 'he',
@@ -123,7 +155,38 @@ export function normalizeTrackLang(raw: string): string {
 }
 
 function normalizeCueText(text: string): string {
-  return text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  const rawLines = text
+    .replace(/\r\n?/g, '\n')
+    // YouTube 字幕中非行首的 `>>` 表示切换说话人，拆成独立段落
+    .replace(/\s+(?=>>)/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  if (rawLines.length === 0) return '';
+
+  const paragraphs: string[] = [];
+  for (const line of rawLines) {
+    const prev = paragraphs[paragraphs.length - 1];
+    if (!prev) {
+      paragraphs.push(line);
+      continue;
+    }
+    // 前一行已收句，或当前行以说话人/对白标记开头时保留段落分隔；其余视为单句折行合并
+    if (SENTENCE_END_RE.test(prev) || SPEAKER_START_RE.test(line)) {
+      paragraphs.push(line);
+    } else {
+      paragraphs[paragraphs.length - 1] = joinSegments(prev, line);
+    }
+  }
+  return paragraphs.join('\n');
+}
+
+export function splitCueSegments(text: string): string[] {
+  return text
+    .split('\n')
+    .map((part) => part.trim())
+    .filter(Boolean);
 }
 
 function decodeXmlEntities(text: string): string {
@@ -156,33 +219,143 @@ function countCjk(text: string): number {
   return count;
 }
 
-function parseJson3Raw(body: string): { raw: RawCue[]; hasAppend: boolean } {
-  const payload = JSON.parse(body) as Json3Payload;
-  const events = Array.isArray(payload.events) ? payload.events : [];
-  const raw: RawCue[] = [];
-  let hasAppend = false;
+function endsSentence(text: string): boolean {
+  const trimmed = text.trimEnd();
+  return SENTENCE_END_RE.test(trimmed) && !ABBREV_END_RE.test(trimmed);
+}
 
-  for (const ev of events) {
-    if (ev.aAppend === 1) hasAppend = true;
-    if (!Array.isArray(ev.segs) || ev.segs.length === 0) continue;
+interface SegToken {
+  text: string;
+  offsetMs: number;
+}
 
-    let joined = '';
-    let maxOffsetMs = 0;
-    for (const seg of ev.segs) {
-      if (typeof seg.utf8 === 'string') joined += seg.utf8;
-      if (typeof seg.tOffsetMs === 'number' && seg.tOffsetMs > maxOffsetMs) {
-        maxOffsetMs = seg.tOffsetMs;
-      }
+function expandSegTokens(segs: readonly Json3Seg[], durMs: number): SegToken[] {
+  const tokens: SegToken[] = [];
+  let lastOffset = 0;
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    const utf8 = typeof seg.utf8 === 'string' ? seg.utf8 : '';
+    const offset =
+      typeof seg.tOffsetMs === 'number' && seg.tOffsetMs >= 0
+        ? Math.min(durMs, Math.round(seg.tOffsetMs))
+        : lastOffset;
+    lastOffset = Math.max(lastOffset, offset);
+    if (!utf8) continue;
+
+    // 单个 seg 内部若包含句末标点+空白（或 `>>` 切换说话人），按字符位置线性插值切分
+    const nextSegOffset =
+      i + 1 < segs.length && typeof segs[i + 1]?.tOffsetMs === 'number'
+        ? Math.max(offset, Math.min(durMs, Math.round(segs[i + 1]!.tOffsetMs!)))
+        : durMs;
+    const spanMs = Math.max(0, nextSegOffset - offset);
+
+    const parts = utf8.split(/(?<=[.!?。！？…])(?=\s+)|(?=\s+>>)/);
+    if (parts.length === 1) {
+      tokens.push({ text: utf8, offsetMs: offset });
+      continue;
     }
 
-    const text = normalizeCueText(joined);
-    if (!text) continue;
+    let consumed = 0;
+    const totalLen = Math.max(1, utf8.length);
+    for (const part of parts) {
+      if (!part) continue;
+      const partOffset = offset + Math.round((consumed / totalLen) * spanMs);
+      tokens.push({ text: part, offsetMs: partOffset });
+      consumed += part.length;
+    }
+  }
+
+  return tokens;
+}
+
+function parseJson3Raw(body: string, isAsr: boolean): { raw: RawCue[]; hasAppend: boolean } {
+  const payload = JSON.parse(body) as Json3Payload;
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  const hasAppend = events.some((ev) => ev.aAppend === 1);
+  const splitBySentence = isAsr || hasAppend;
+  const raw: RawCue[] = [];
+
+  for (const ev of events) {
+    if (!Array.isArray(ev.segs) || ev.segs.length === 0) continue;
 
     const startMs = Math.max(0, Math.round(ev.tStartMs ?? 0));
     const durMs = Math.max(200, Math.round(ev.dDurationMs ?? 3000));
     const endMs = startMs + durMs;
-    const spokenEndMs = maxOffsetMs > 0 ? Math.min(endMs, startMs + maxOffsetMs + 600) : endMs;
-    raw.push({ startMs, endMs, spokenEndMs, text });
+
+    if (!splitBySentence) {
+      let joined = '';
+      let maxOffsetMs = 0;
+      for (const seg of ev.segs) {
+        if (typeof seg.utf8 === 'string') joined += seg.utf8;
+        if (typeof seg.tOffsetMs === 'number' && seg.tOffsetMs > maxOffsetMs) {
+          maxOffsetMs = seg.tOffsetMs;
+        }
+      }
+      const text = normalizeCueText(joined);
+      if (!text) continue;
+      const spokenEndMs = maxOffsetMs > 0 ? Math.min(endMs, startMs + maxOffsetMs + 600) : endMs;
+      raw.push({ startMs, endMs, spokenEndMs, text });
+      continue;
+    }
+
+    // ASR 轨道按词级 tOffsetMs 在句末标点处精确切分，避免把上一句尾和下一句头粘在同一条字幕里
+    const tokens = expandSegTokens(ev.segs, durMs);
+    if (tokens.length === 0) continue;
+
+    let pieceText = '';
+    let pieceStartOffset = tokens[0]!.offsetMs;
+    let pieceLastOffset = pieceStartOffset;
+
+    const emitPiece = (nextOffset: number | null): void => {
+      const text = normalizeCueText(pieceText);
+      pieceText = '';
+      if (!text) return;
+      const pStart = startMs + pieceStartOffset;
+      const pEnd =
+        nextOffset !== null
+          ? Math.max(pStart + 200, startMs + nextOffset)
+          : Math.max(pStart + 200, endMs);
+      const pSpokenEnd =
+        nextOffset !== null
+          ? pEnd
+          : pieceLastOffset > pieceStartOffset
+            ? Math.min(pEnd, startMs + pieceLastOffset + 600)
+            : pEnd;
+      raw.push({ startMs: pStart, endMs: pEnd, spokenEndMs: pSpokenEnd, text });
+    };
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      const nextTok = tokens[i + 1] ?? null;
+
+      if (pieceText && SPEAKER_START_RE.test(tok.text.trimStart())) {
+        emitPiece(tok.offsetMs);
+        pieceStartOffset = tok.offsetMs;
+      }
+
+      if (!pieceText) {
+        pieceStartOffset = tok.offsetMs;
+      }
+      pieceText += tok.text;
+      pieceLastOffset = Math.max(pieceLastOffset, tok.offsetMs);
+
+      if (endsSentence(pieceText)) {
+        const nextOffset =
+          nextTok && nextTok.offsetMs > pieceStartOffset
+            ? nextTok.offsetMs
+            : nextTok
+              ? Math.min(durMs, pieceLastOffset + 200)
+              : null;
+        emitPiece(nextOffset);
+        if (nextTok) {
+          pieceStartOffset = nextOffset ?? nextTok.offsetMs;
+          pieceLastOffset = pieceStartOffset;
+        }
+      }
+    }
+
+    emitPiece(null);
   }
 
   return { raw, hasAppend };
@@ -268,25 +441,44 @@ function mergeAsrRaw(raw: RawCue[]): SubtitleCue[] {
     } else {
       const gap = item.startMs - accSpokenEnd;
       const nextDuration = item.spokenEndMs - accStart;
-      const cjkCount = countCjk(accText);
-      const tooLong =
-        cjkCount >= ASR_MAX_CJK_CHARS ||
-        (cjkCount < accText.length / 2 && accText.length >= ASR_MAX_CHARS);
+      const startsNewTurn =
+        SPEAKER_START_RE.test(item.text) || item.text.includes('\n') || accText.includes('\n');
+      const candidate = startsNewTurn ? '' : joinSegments(accText, item.text);
+      const cjkCount = countCjk(candidate);
+      const isCjk = cjkCount >= candidate.length / 2;
+      const hardTooLong =
+        !startsNewTurn &&
+        (isCjk ? cjkCount > ASR_HARD_CJK_CHARS : candidate.length > ASR_HARD_CHARS);
+      const softTooLong =
+        !startsNewTurn &&
+        (isCjk ? cjkCount > ASR_SOFT_CJK_CHARS : candidate.length > ASR_SOFT_CHARS);
 
-      if (gap > ASR_MAX_GAP_MS || nextDuration > ASR_MAX_DURATION_MS || tooLong) {
+      const reachedSoftLimit = nextDuration > ASR_SOFT_DURATION_MS || softTooLong;
+      const naturalBreak =
+        reachedSoftLimit &&
+        !DANGLING_END_RE.test(accText) &&
+        (gap >= ASR_SOFT_GAP_MS || CLAUSE_END_RE.test(accText) || CLAUSE_START_RE.test(item.text));
+
+      if (
+        startsNewTurn ||
+        gap > ASR_MAX_GAP_MS ||
+        nextDuration > ASR_HARD_DURATION_MS ||
+        hardTooLong ||
+        naturalBreak
+      ) {
         flush();
         accStart = item.startMs;
         accEnd = item.endMs;
         accSpokenEnd = item.spokenEndMs;
         accText = item.text;
       } else {
-        accText = joinSegments(accText, item.text);
+        accText = candidate;
         accEnd = Math.max(accEnd, item.endMs);
         accSpokenEnd = Math.max(accSpokenEnd, item.spokenEndMs);
       }
     }
 
-    if (SENTENCE_END_RE.test(accText)) {
+    if (endsSentence(accText)) {
       flush();
     }
   }
@@ -316,7 +508,7 @@ export function parseTimedtext(body: string, isAsr: boolean): SubtitleCue[] {
   let raw: RawCue[];
   let detectedAsr = isAsr;
   if (trimmed.startsWith('{')) {
-    const parsed = parseJson3Raw(trimmed);
+    const parsed = parseJson3Raw(trimmed, isAsr);
     raw = parsed.raw;
     if (parsed.hasAppend) detectedAsr = true;
   } else if (trimmed.startsWith('<')) {
@@ -347,12 +539,101 @@ export function findActiveCueIndex(cues: readonly SubtitleCue[], timeMs: number)
   return timeMs < cues[candidate]!.endMs ? candidate : -1;
 }
 
+export function findDisplayCueIndex(cues: readonly SubtitleCue[], timeMs: number): number {
+  const activeIdx = findActiveCueIndex(cues, timeMs);
+  if (activeIdx !== -1) return activeIdx;
+
+  // 句间短停顿保留当前句一小会儿，避免阅读中途闪黑
+  let lo = 0;
+  let hi = cues.length - 1;
+  let lastEnded = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid]!.endMs <= timeMs) {
+      lastEnded = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lastEnded !== -1 && timeMs - cues[lastEnded]!.endMs <= CUE_LINGER_MS) {
+    return lastEnded;
+  }
+  return -1;
+}
+
+export function buildBatchPrompt(items: readonly string[], contextBefore: readonly string[]): string {
+  const parts: string[] = [];
+  if (contextBefore.length > 0) {
+    parts.push('前文参考（仅作语境，不要翻译输出）：');
+    for (const line of contextBefore) {
+      parts.push(`- ${line}`);
+    }
+    parts.push('');
+  }
+  parts.push('待翻译字幕：');
+  for (let i = 0; i < items.length; i++) {
+    parts.push(`[${i + 1}] ${items[i]}`);
+  }
+  return parts.join('\n');
+}
+
+export function parseBatchTranslation(rawOutput: string, expectedCount: number): string[] | null {
+  if (expectedCount <= 0) return [];
+  const cleaned = rawOutput
+    .trim()
+    .replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '')
+    .replace(/\n?```\s*$/, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const map = new Map<number, string>();
+  let currentId: number | null = null;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^[\[【](\d+)[\]】]\s*[:：]?\s*(.*)$/.exec(line);
+    if (match) {
+      const id = Number.parseInt(match[1]!, 10);
+      if (!Number.isFinite(id) || id < 1 || id > expectedCount || map.has(id)) {
+        return null;
+      }
+      currentId = id;
+      map.set(id, (match[2] ?? '').trim());
+    } else if (currentId !== null) {
+      const prev = map.get(currentId) ?? '';
+      map.set(currentId, prev ? `${prev} ${line}` : line);
+    } else {
+      return null;
+    }
+  }
+
+  if (map.size !== expectedCount) return null;
+  const result: string[] = [];
+  for (let i = 1; i <= expectedCount; i++) {
+    const text = map.get(i)?.trim();
+    if (!text) return null;
+    result.push(text);
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // YouTube Watch 播放器双语字幕控制器
 // ---------------------------------------------------------------------------
 
+interface BatchTranslateResult {
+  items: string[];
+  targetLanguage: string;
+}
+
 interface ControllerDeps {
   translateFn?: typeof translate;
+  translateBatchFn?: (
+    items: string[],
+    contextBefore: string[],
+    sourceLang: string,
+  ) => Promise<BatchTranslateResult | null>;
   resolveSourceLangFn?: typeof resolveSourceLanguage;
   getConfigFn?: typeof getConfig;
   fetchFn?: typeof fetch;
@@ -368,12 +649,15 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   const ownFetchUrls = new Set<string>();
   const trackWaiters = new Map<string, Array<(track: TrackCapture) => void>>();
 
-  let enabled = false;
+  let displayMode: SubtitleDisplayMode = 'off';
+  let menuOpen = false;
   let sessionId = 0;
   let currentVideoId: string | null = null;
   let activeTrackUrl = '';
   let activeTrackLang = '';
   let resolvedSourceLangPromise: Promise<string> | null = null;
+  let useBatchMode: boolean | null = null;
+  let resolvingBatchMode = false;
 
   let cues: SubtitleCue[] = [];
   const translations = new Map<number, TranslatedEntry>();
@@ -386,12 +670,16 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   let playerEl: HTMLElement | null = null;
   let videoEl: HTMLVideoElement | null = null;
   let buttonEl: HTMLButtonElement | null = null;
+  let tooltipEl: HTMLDivElement | null = null;
+  let menuEl: HTMLDivElement | null = null;
   let overlayEl: HTMLDivElement | null = null;
   let ccObserver: MutationObserver | null = null;
   let domObserver: MutationObserver | null = null;
   let perfObserver: PerformanceObserver | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let ignoringCcOff = false;
+
+  const isEnabled = (): boolean => displayMode !== 'off';
 
   function injectStyle(): void {
     if (document.getElementById(STYLE_ID)) return;
@@ -422,7 +710,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
       #${BUTTON_ID}:hover svg {
         opacity: 1;
       }
-      #${BUTTON_ID}[aria-pressed="true"]::after {
+      #${BUTTON_ID}[data-active="true"]::after {
         content: "";
         position: absolute;
         left: 50%;
@@ -433,6 +721,93 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
         background: #ff0000;
         transform: translateX(-50%);
       }
+      #${TOOLTIP_ID} {
+        position: absolute;
+        z-index: 66;
+        pointer-events: none;
+        padding: 5px 9px;
+        border-radius: 4px;
+        background: rgba(28, 28, 28, 0.9);
+        color: #eeeeee;
+        font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.25;
+        white-space: nowrap;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      }
+      #${TOOLTIP_ID}[hidden] {
+        display: none !important;
+      }
+      #${MENU_ID} {
+        position: absolute;
+        z-index: 68;
+        min-width: 184px;
+        padding: 6px 0;
+        border-radius: 12px;
+        background: rgba(28, 28, 28, 0.94);
+        backdrop-filter: blur(8px);
+        color: #ffffff;
+        font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+        user-select: none;
+      }
+      #${MENU_ID}[hidden] {
+        display: none !important;
+      }
+      #${MENU_ID} .tnyl-yt-menu-title {
+        padding: 6px 14px 8px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+        margin-bottom: 4px;
+        font-size: 12px;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.65);
+        text-align: left;
+      }
+      #${MENU_ID} .tnyl-yt-menu-item {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 9px 14px;
+        border: 0;
+        background: transparent;
+        color: #ffffff;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      #${MENU_ID} .tnyl-yt-menu-item:hover,
+      #${MENU_ID} .tnyl-yt-menu-item:focus-visible {
+        background: rgba(255, 255, 255, 0.12);
+        outline: none;
+      }
+      #${MENU_ID} .tnyl-yt-menu-check {
+        width: 16px;
+        height: 16px;
+        flex: 0 0 16px;
+        fill: currentColor;
+        opacity: 0;
+      }
+      #${MENU_ID} .tnyl-yt-menu-item[aria-checked="true"] .tnyl-yt-menu-check {
+        opacity: 1;
+      }
+      #${MENU_ID} .tnyl-yt-menu-text {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      #${MENU_ID} .tnyl-yt-menu-label {
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.3;
+      }
+      #${MENU_ID} .tnyl-yt-menu-desc {
+        font-size: 11px;
+        line-height: 1.2;
+        color: rgba(255, 255, 255, 0.6);
+      }
       #${OVERLAY_ID} {
         position: absolute;
         left: 50%;
@@ -441,6 +816,10 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
         max-width: min(88%, 920px);
         z-index: 60;
         pointer-events: none;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
         text-align: center;
         font-family: "YouTube Noto", Roboto, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
         font-size: clamp(14px, 1.8vw, 22px);
@@ -463,7 +842,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
         display: inline-flex;
         flex-direction: column;
         align-items: center;
-        gap: 4px;
+        gap: 3px;
         padding: 6px 14px;
         border-radius: 6px;
         background: rgba(8, 8, 8, 0.78);
@@ -472,16 +851,16 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
         white-space: pre-wrap;
         word-break: break-word;
       }
-      #${OVERLAY_ID} .tnyl-yt-orig {
-        font-size: 0.86em;
-        line-height: 1.35;
-        opacity: 0.88;
-      }
       #${OVERLAY_ID} .tnyl-yt-trans {
         font-size: 1em;
-        line-height: 1.4;
+        line-height: 1.38;
         font-weight: 500;
         color: #ffffff;
+      }
+      #${OVERLAY_ID} .tnyl-yt-orig {
+        font-size: 0.8em;
+        line-height: 1.32;
+        color: rgba(255, 255, 255, 0.82);
       }
       #${OVERLAY_ID} .tnyl-yt-trans[data-pending] {
         opacity: 0.6;
@@ -520,10 +899,10 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
       for (const resolve of waiters) resolve(capture);
     }
 
-    // 若用户已在看双语字幕时切换了字幕语言（非首次等待触发），自动加载新轨
+    // 若用户已在看翻译字幕时切换了字幕语言（非首次等待触发），自动加载新轨
     if (
       !hadWaiters &&
-      enabled &&
+      isEnabled() &&
       activeTrackUrl !== '' &&
       capture.videoId === currentVideoId &&
       capture.url !== activeTrackUrl
@@ -623,10 +1002,10 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     if (autoHide) {
       noticeTimer = setTimeout(() => {
         noticeTimer = null;
-        if (!enabled && overlayEl) {
+        if (!isEnabled() && overlayEl) {
           overlayEl.hidden = true;
           overlayEl.replaceChildren();
-        } else if (enabled) {
+        } else if (isEnabled()) {
           renderCurrentCue(true);
         }
       }, NOTICE_DURATION_MS);
@@ -647,12 +1026,228 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     return playerEl.classList.contains('ad-showing') || playerEl.classList.contains('ad-interrupting');
   }
 
+  function getTooltipText(): string {
+    if (displayMode === 'bilingual') return '字幕翻译 · 双语字幕';
+    if (displayMode === 'translated-only') return '字幕翻译 · 仅显示译文';
+    return '字幕翻译';
+  }
+
+  function positionAboveButton(el: HTMLElement, gapPx: number): void {
+    el.hidden = false;
+    if (!playerEl || !buttonEl) {
+      el.style.left = '';
+      el.style.right = '12px';
+      el.style.bottom = '58px';
+      return;
+    }
+    const playerRect = playerEl.getBoundingClientRect();
+    const btnRect = buttonEl.getBoundingClientRect();
+    if (playerRect.width <= 0 || btnRect.width <= 0) {
+      el.style.left = '';
+      el.style.right = '12px';
+      el.style.bottom = '58px';
+      return;
+    }
+    const elWidth = el.offsetWidth || el.getBoundingClientRect().width;
+    const centerX = btnRect.left - playerRect.left + btnRect.width / 2;
+    const maxLeft = Math.max(12, playerRect.width - elWidth - 12);
+    const left = Math.min(Math.max(12, centerX - elWidth / 2), maxLeft);
+    const bottom = Math.max(54, playerRect.bottom - btnRect.top + gapPx);
+    el.style.right = '';
+    el.style.left = `${Math.round(left)}px`;
+    el.style.bottom = `${Math.round(bottom)}px`;
+  }
+
+  function ensureTooltip(): HTMLDivElement | null {
+    if (!playerEl) return null;
+    if (tooltipEl && playerEl.contains(tooltipEl)) return tooltipEl;
+    const existing = playerEl.querySelector<HTMLDivElement>(`#${TOOLTIP_ID}`);
+    if (existing) {
+      tooltipEl = existing;
+      return tooltipEl;
+    }
+    const el = document.createElement('div');
+    el.id = TOOLTIP_ID;
+    el.setAttribute('role', 'tooltip');
+    el.hidden = true;
+    playerEl.appendChild(el);
+    tooltipEl = el;
+    return tooltipEl;
+  }
+
+  function showTooltip(): void {
+    if (menuOpen) return;
+    const el = ensureTooltip();
+    if (!el) return;
+    el.textContent = getTooltipText();
+    positionAboveButton(el, 10);
+  }
+
+  function hideTooltip(): void {
+    if (tooltipEl) tooltipEl.hidden = true;
+  }
+
+  function updateMenuState(): void {
+    if (!menuEl) return;
+    const items = menuEl.querySelectorAll<HTMLButtonElement>('.tnyl-yt-menu-item');
+    for (const item of items) {
+      const itemMode = item.getAttribute('data-mode');
+      item.setAttribute('aria-checked', String(itemMode === displayMode));
+    }
+  }
+
+  function ensureMenu(): HTMLDivElement | null {
+    if (!playerEl) return null;
+    if (menuEl && playerEl.contains(menuEl)) return menuEl;
+    const existing = playerEl.querySelector<HTMLDivElement>(`#${MENU_ID}`);
+    if (existing) {
+      menuEl = existing;
+      return menuEl;
+    }
+
+    const el = document.createElement('div');
+    el.id = MENU_ID;
+    el.setAttribute('role', 'menu');
+    el.setAttribute('aria-label', '字幕翻译选项');
+    el.hidden = true;
+    el.addEventListener('click', (event) => {
+      event.stopPropagation();
+    });
+
+    const title = document.createElement('div');
+    title.className = 'tnyl-yt-menu-title';
+    title.textContent = '字幕翻译';
+    el.appendChild(title);
+
+    const options: Array<{ mode: SubtitleDisplayMode; label: string; desc?: string }> = [
+      { mode: 'bilingual', label: '双语字幕', desc: '译文在上，原文在下' },
+      { mode: 'translated-only', label: '仅显示译文' },
+      { mode: 'off', label: '关闭' },
+    ];
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    for (const opt of options) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'tnyl-yt-menu-item';
+      item.setAttribute('role', 'menuitemradio');
+      item.setAttribute('data-mode', opt.mode);
+      item.setAttribute('aria-checked', String(opt.mode === displayMode));
+
+      const check = document.createElementNS(svgNS, 'svg');
+      check.setAttribute('class', 'tnyl-yt-menu-check');
+      check.setAttribute('viewBox', '0 0 24 24');
+      check.setAttribute('aria-hidden', 'true');
+      const checkPath = document.createElementNS(svgNS, 'path');
+      checkPath.setAttribute('d', 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z');
+      check.appendChild(checkPath);
+      item.appendChild(check);
+
+      const textWrap = document.createElement('span');
+      textWrap.className = 'tnyl-yt-menu-text';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'tnyl-yt-menu-label';
+      labelEl.textContent = opt.label;
+      textWrap.appendChild(labelEl);
+      if (opt.desc) {
+        const descEl = document.createElement('span');
+        descEl.className = 'tnyl-yt-menu-desc';
+        descEl.textContent = opt.desc;
+        textWrap.appendChild(descEl);
+      }
+      item.appendChild(textWrap);
+
+      item.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeMenu();
+        void setMode(opt.mode);
+      });
+      el.appendChild(item);
+    }
+
+    playerEl.appendChild(el);
+    menuEl = el;
+    return menuEl;
+  }
+
+  let menuListenersAttached = false;
+
+  function onDocumentMouseDown(event: Event): void {
+    if (!menuOpen) return;
+    const target = event.target as Node | null;
+    if (target && (menuEl?.contains(target) || buttonEl?.contains(target))) return;
+    closeMenu();
+  }
+
+  function onDocumentKeyDown(event: KeyboardEvent): void {
+    if (!menuOpen || event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeMenu();
+    buttonEl?.focus();
+  }
+
+  function onViewportLayoutChange(): void {
+    if (menuOpen) closeMenu();
+    hideTooltip();
+  }
+
+  function attachMenuDismissListeners(): void {
+    if (menuListenersAttached) return;
+    menuListenersAttached = true;
+    document.addEventListener('mousedown', onDocumentMouseDown, true);
+    document.addEventListener('keydown', onDocumentKeyDown, true);
+    document.addEventListener('fullscreenchange', onViewportLayoutChange);
+    window.addEventListener('resize', onViewportLayoutChange);
+  }
+
+  function detachMenuDismissListeners(): void {
+    if (!menuListenersAttached) return;
+    menuListenersAttached = false;
+    document.removeEventListener('mousedown', onDocumentMouseDown, true);
+    document.removeEventListener('keydown', onDocumentKeyDown, true);
+    document.removeEventListener('fullscreenchange', onViewportLayoutChange);
+    window.removeEventListener('resize', onViewportLayoutChange);
+  }
+
+  function openMenu(): void {
+    hideTooltip();
+    const el = ensureMenu();
+    if (!el) return;
+    menuOpen = true;
+    updateMenuState();
+    positionAboveButton(el, 12);
+    buttonEl?.setAttribute('aria-expanded', 'true');
+    attachMenuDismissListeners();
+  }
+
+  function closeMenu(): void {
+    menuOpen = false;
+    detachMenuDismissListeners();
+    if (menuEl) menuEl.hidden = true;
+    buttonEl?.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleMenu(): void {
+    if (menuOpen) {
+      closeMenu();
+    } else {
+      openMenu();
+    }
+  }
+
   function updateButtonState(): void {
     if (!buttonEl) return;
-    buttonEl.setAttribute('aria-pressed', String(enabled));
-    const label = enabled ? '关闭双语字幕翻译' : '开启双语字幕翻译';
-    buttonEl.title = label;
+    const active = isEnabled();
+    buttonEl.setAttribute('data-active', String(active));
+    buttonEl.setAttribute('aria-expanded', String(menuOpen));
+    const label = getTooltipText();
     buttonEl.setAttribute('aria-label', label);
+    buttonEl.setAttribute('data-title-no-tooltip', label);
+    if (tooltipEl && !tooltipEl.hidden) {
+      tooltipEl.textContent = label;
+    }
+    updateMenuState();
   }
 
   function resetTrackState(): void {
@@ -668,7 +1263,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   function disable(): void {
-    enabled = false;
+    displayMode = 'off';
     sessionId++;
     pendingQueue = [];
     inFlightIndices.clear();
@@ -796,7 +1391,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     scheduleTranslations();
   }
 
-  async function enable(): Promise<void> {
+  async function enable(mode: Exclude<SubtitleDisplayMode, 'off'> = 'bilingual'): Promise<void> {
     const videoId = getVideoId(location.href);
     if (!videoId || !playerEl) return;
     currentVideoId = videoId;
@@ -810,7 +1405,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
       return;
     }
 
-    enabled = true;
+    displayMode = mode;
     const mySession = ++sessionId;
     updateButtonState();
 
@@ -836,16 +1431,61 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     await loadTrackAndStart(track, mySession, fromCache);
   }
 
+  async function setMode(nextMode: SubtitleDisplayMode): Promise<void> {
+    if (nextMode === 'off') {
+      disable();
+      return;
+    }
+    if (isEnabled()) {
+      displayMode = nextMode;
+      updateButtonState();
+      renderCurrentCue(true);
+      return;
+    }
+    await enable(nextMode);
+  }
+
   function toggle(): void {
-    if (enabled) {
+    if (isEnabled()) {
       disable();
     } else {
-      void enable();
+      void enable('bilingual');
     }
   }
 
+  function buildSegmentBox(
+    seg: string,
+    entry: TranslatedEntry | undefined,
+    segIdx: number,
+  ): HTMLDivElement {
+    const box = document.createElement('div');
+    box.className = 'tnyl-yt-box';
+
+    // 电影字幕排版：译文在上，原文在下；多段时每段独立成组分开显示
+    const trans = document.createElement('div');
+    trans.className = 'tnyl-yt-trans';
+    if (entry) {
+      trans.lang = entry.targetLanguage;
+      trans.textContent = entry.segments[segIdx] ?? entry.segments[0] ?? '';
+      if (entry.error) trans.setAttribute('data-error', '');
+    } else {
+      trans.setAttribute('data-pending', '');
+      trans.textContent = '翻译中…';
+    }
+    box.appendChild(trans);
+
+    if (displayMode === 'bilingual') {
+      const orig = document.createElement('div');
+      orig.className = 'tnyl-yt-orig';
+      orig.textContent = seg;
+      box.appendChild(orig);
+    }
+
+    return box;
+  }
+
   function renderCurrentCue(force = false): void {
-    if (!enabled) return;
+    if (!isEnabled()) return;
     if (isAdShowing()) {
       hideOverlay();
       return;
@@ -854,7 +1494,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     if (!el || cues.length === 0) return;
 
     const nowMs = (videoEl?.currentTime ?? 0) * 1000;
-    const idx = findActiveCueIndex(cues, nowMs);
+    const idx = findDisplayCueIndex(cues, nowMs);
     if (idx === -1) {
       if (lastRenderedIndex !== -1 || force) {
         el.hidden = true;
@@ -866,39 +1506,65 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     }
 
     const cue = cues[idx]!;
+    const segments = splitCueSegments(cue.text);
     const entry = translations.get(idx);
-    const renderKey = `${idx}:${entry ? `${entry.error ? 'e' : 't'}:${entry.text}` : 'pending'}`;
+
+    const renderKey = [
+      displayMode,
+      idx,
+      entry ? `${entry.error ? 'e' : 't'}:${entry.segments.join('\u0000')}` : 'pending',
+    ].join('|');
     if (!force && renderKey === lastRenderedKey) return;
 
-    const box = document.createElement('div');
-    box.className = 'tnyl-yt-box';
-
-    const orig = document.createElement('div');
-    orig.className = 'tnyl-yt-orig';
-    orig.textContent = cue.text;
-    box.appendChild(orig);
-
-    const trans = document.createElement('div');
-    trans.className = 'tnyl-yt-trans';
-    if (entry) {
-      trans.lang = entry.targetLanguage;
-      trans.textContent = entry.text;
-      if (entry.error) trans.setAttribute('data-error', '');
-    } else {
-      trans.setAttribute('data-pending', '');
-      trans.textContent = '翻译中…';
+    const boxes: HTMLDivElement[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      boxes.push(buildSegmentBox(segments[i]!, entry, i));
     }
-    box.appendChild(trans);
 
-    el.replaceChildren(box);
+    el.replaceChildren(...boxes);
     el.hidden = false;
     lastRenderedIndex = idx;
     lastRenderedKey = renderKey;
   }
 
-  function pumpQueue(mySession: number): void {
+  async function translateBatchViaBackend(
+    items: string[],
+    contextBefore: string[],
+    sourceLang: string,
+  ): Promise<BatchTranslateResult | null> {
+    if (deps.translateBatchFn) {
+      return deps.translateBatchFn(items, contextBefore, sourceLang);
+    }
+    const cfg = await getConfigFn();
+    if (cfg.active !== 'custom') return null;
+    const explicitSource = Boolean(cfg.sourceLanguage && cfg.sourceLanguage !== 'auto');
+    const targetLanguage = pickTargetLanguage(sourceLang, cfg.targetLanguage, explicitSource);
+    const userPrompt = buildBatchPrompt(items, contextBefore);
+    const raw = await translateViaLlm(userPrompt, targetLanguage, {
+      ...cfg.custom,
+      system: SUBTITLE_BATCH_SYSTEM_PROMPT,
+      promptTemplate: '{source_text}',
+    });
+    const parsed = parseBatchTranslation(raw, items.length);
+    if (!parsed) return null;
+    return { items: parsed, targetLanguage };
+  }
+
+  function collectContextBefore(firstCueIdx: number): string[] {
+    const context: string[] = [];
+    let anchorStart = cues[firstCueIdx]?.startMs ?? 0;
+    for (let i = firstCueIdx - 1; i >= 0 && context.length < BATCH_CONTEXT_CUES; i--) {
+      const prevCue = cues[i]!;
+      if (anchorStart - prevCue.endMs > BATCH_CONTEXT_MAX_GAP_MS) break;
+      context.unshift(prevCue.text.replace(/\n/g, ' / '));
+      anchorStart = prevCue.startMs;
+    }
+    return context;
+  }
+
+  function pumpSingleQueue(mySession: number): void {
     while (inFlightCount < MAX_CONCURRENT && pendingQueue.length > 0) {
-      if (!enabled || document.hidden || mySession !== sessionId) return;
+      if (!isEnabled() || document.hidden || mySession !== sessionId) return;
       const idx = pendingQueue.shift();
       if (idx === undefined) return;
       if (translations.has(idx) || inFlightIndices.has(idx)) continue;
@@ -911,28 +1577,32 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
 
       void (async () => {
         try {
+          const segments = splitCueSegments(cue.text);
           const sourceLang = await resolveTrackSourceLanguage(cue.text);
           if (mySession !== sessionId) return;
-          const result = await translateFn(cue.text, sourceLang);
+          const results = await Promise.all(segments.map((seg) => translateFn(seg, sourceLang)));
           if (mySession !== sessionId) return;
           translations.set(idx, {
-            text: result.text,
-            targetLanguage: result.targetLanguage,
+            segments: results.map((r) => r.text),
+            targetLanguage: results[0]?.targetLanguage ?? 'zh-Hans',
           });
         } catch (err) {
           if (mySession !== sessionId) return;
           const msg = err instanceof Error ? err.message : '翻译失败';
           console.warn('[叫你翻译你聋吗] YouTube 字幕翻译失败:', msg);
+          const count = Math.max(1, splitCueSegments(cue.text).length);
           translations.set(idx, {
-            text: `[翻译失败] ${msg}`,
+            segments: Array.from({ length: count }, () => `[翻译失败] ${msg}`),
             targetLanguage: 'zh-Hans',
             error: true,
           });
         } finally {
           inFlightIndices.delete(idx);
           inFlightCount--;
-          if (mySession === sessionId && enabled) {
-            if (idx === lastRenderedIndex) renderCurrentCue(true);
+          if (mySession === sessionId && isEnabled()) {
+            if (idx === lastRenderedIndex) {
+              renderCurrentCue(true);
+            }
             pumpQueue(mySession);
           }
         }
@@ -940,12 +1610,143 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     }
   }
 
-  function scheduleTranslations(): void {
-    if (!enabled || document.hidden || cues.length === 0) return;
-    const nowMs = (videoEl?.currentTime ?? 0) * 1000;
-    const activeIdx = findActiveCueIndex(cues, nowMs);
+  function pumpBatchQueue(mySession: number): void {
+    while (inFlightCount < MAX_CONCURRENT_BATCHES && pendingQueue.length > 0) {
+      if (!isEnabled() || document.hidden || mySession !== sessionId) return;
 
-    let startIdx = activeIdx;
+      const batchIndices: number[] = [];
+      let batchChars = 0;
+      while (pendingQueue.length > 0 && batchIndices.length < BATCH_MAX_CUES) {
+        const nextIdx = pendingQueue[0]!;
+        if (translations.has(nextIdx) || inFlightIndices.has(nextIdx)) {
+          pendingQueue.shift();
+          continue;
+        }
+        const cue = cues[nextIdx];
+        if (!cue) {
+          pendingQueue.shift();
+          continue;
+        }
+        if (batchIndices.length > 0) {
+          const prevIdx = batchIndices[batchIndices.length - 1]!;
+          if (nextIdx !== prevIdx + 1 || batchChars + cue.text.length > BATCH_MAX_CHARS) {
+            break;
+          }
+        }
+        pendingQueue.shift();
+        batchIndices.push(nextIdx);
+        batchChars += cue.text.length;
+      }
+
+      if (batchIndices.length === 0) return;
+
+      inFlightCount++;
+      for (const idx of batchIndices) inFlightIndices.add(idx);
+
+      void (async () => {
+        let fallbackToSingle = false;
+        try {
+          const sampleText = cues[batchIndices[0]!]!.text;
+          const sourceLang = await resolveTrackSourceLanguage(sampleText);
+          if (mySession !== sessionId) return;
+
+          const items: string[] = [];
+          const perCueCounts: number[] = [];
+          for (const idx of batchIndices) {
+            const segs = splitCueSegments(cues[idx]!.text);
+            perCueCounts.push(segs.length);
+            for (const s of segs) items.push(s);
+          }
+
+          const contextBefore = collectContextBefore(batchIndices[0]!);
+          const batchResult = await translateBatchViaBackend(items, contextBefore, sourceLang);
+          if (mySession !== sessionId) return;
+
+          if (!batchResult || batchResult.items.length !== items.length) {
+            // 专用单句模型（如 Hy-MT）未按编号格式返回时自动退回逐条翻译
+            useBatchMode = false;
+            fallbackToSingle = true;
+            return;
+          }
+
+          let cursor = 0;
+          for (let i = 0; i < batchIndices.length; i++) {
+            const idx = batchIndices[i]!;
+            const count = perCueCounts[i]!;
+            translations.set(idx, {
+              segments: batchResult.items.slice(cursor, cursor + count),
+              targetLanguage: batchResult.targetLanguage,
+            });
+            cursor += count;
+          }
+        } catch (err) {
+          if (mySession !== sessionId) return;
+          const msg = err instanceof Error ? err.message : '翻译失败';
+          console.warn('[叫你翻译你聋吗] YouTube 字幕批量翻译失败:', msg);
+          for (const idx of batchIndices) {
+            const count = Math.max(1, splitCueSegments(cues[idx]!.text).length);
+            translations.set(idx, {
+              segments: Array.from({ length: count }, () => `[翻译失败] ${msg}`),
+              targetLanguage: 'zh-Hans',
+              error: true,
+            });
+          }
+        } finally {
+          for (const idx of batchIndices) inFlightIndices.delete(idx);
+          inFlightCount--;
+          if (mySession === sessionId && isEnabled()) {
+            if (fallbackToSingle) {
+              pendingQueue = [...batchIndices, ...pendingQueue];
+            } else if (batchIndices.includes(lastRenderedIndex)) {
+              renderCurrentCue(true);
+            }
+            pumpQueue(mySession);
+          }
+        }
+      })();
+    }
+  }
+
+  function pumpQueue(mySession: number): void {
+    if (!isEnabled() || document.hidden || mySession !== sessionId || pendingQueue.length === 0) {
+      return;
+    }
+    if (useBatchMode === null) {
+      if (resolvingBatchMode) return;
+      resolvingBatchMode = true;
+      void (async () => {
+        try {
+          if (deps.translateBatchFn) {
+            useBatchMode = true;
+          } else if (deps.translateFn) {
+            useBatchMode = false;
+          } else {
+            const cfg = await getConfigFn();
+            useBatchMode = cfg.active === 'custom';
+          }
+        } catch {
+          useBatchMode = false;
+        } finally {
+          resolvingBatchMode = false;
+          if (mySession === sessionId && isEnabled()) {
+            pumpQueue(mySession);
+          }
+        }
+      })();
+      return;
+    }
+
+    if (useBatchMode) {
+      pumpBatchQueue(mySession);
+    } else {
+      pumpSingleQueue(mySession);
+    }
+  }
+
+  function scheduleTranslations(): void {
+    if (!isEnabled() || document.hidden || cues.length === 0) return;
+    const nowMs = (videoEl?.currentTime ?? 0) * 1000;
+    let startIdx = findDisplayCueIndex(cues, nowMs);
     if (startIdx === -1) {
       startIdx = cues.findIndex((c) => c.endMs > nowMs);
       if (startIdx === -1) return;
@@ -964,13 +1765,13 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   const onTimeUpdate = (): void => {
-    if (!enabled) return;
+    if (!isEnabled()) return;
     renderCurrentCue();
     scheduleTranslations();
   };
 
   const onSeeked = (): void => {
-    if (!enabled) return;
+    if (!isEnabled()) return;
     renderCurrentCue(true);
     scheduleTranslations();
   };
@@ -996,7 +1797,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     let prevPressed = ccBtn.getAttribute('aria-pressed');
     ccObserver = new MutationObserver(() => {
       const nextPressed = ccBtn.getAttribute('aria-pressed');
-      if (prevPressed === 'true' && nextPressed === 'false' && enabled && !ignoringCcOff) {
+      if (prevPressed === 'true' && nextPressed === 'false' && isEnabled() && !ignoringCcOff) {
         disable();
       }
       prevPressed = nextPressed;
@@ -1009,7 +1810,10 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     btn.id = BUTTON_ID;
     btn.type = 'button';
     btn.className = 'ytp-button';
-    btn.setAttribute('aria-pressed', String(enabled));
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-controls', MENU_ID);
+    btn.setAttribute('data-active', String(isEnabled()));
 
     const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
@@ -1025,9 +1829,13 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     svg.appendChild(path);
     btn.appendChild(svg);
 
+    btn.addEventListener('mouseenter', showTooltip);
+    btn.addEventListener('mouseleave', hideTooltip);
+    btn.addEventListener('focus', showTooltip);
+    btn.addEventListener('blur', hideTooltip);
     btn.addEventListener('click', (event) => {
       event.stopPropagation();
-      toggle();
+      toggleMenu();
     });
     return btn;
   }
@@ -1067,12 +1875,18 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   function unmountPlayerUi(): void {
+    closeMenu();
+    hideTooltip();
     disable();
     ccObserver?.disconnect();
     ccObserver = null;
     bindVideo(null);
     buttonEl?.remove();
     buttonEl = null;
+    tooltipEl?.remove();
+    tooltipEl = null;
+    menuEl?.remove();
+    menuEl = null;
     overlayEl?.remove();
     overlayEl = null;
     playerEl = null;
@@ -1081,6 +1895,8 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   function handleNavigation(): void {
     const nextVideoId = getVideoId(location.href);
     if (nextVideoId !== currentVideoId) {
+      closeMenu();
+      hideTooltip();
       disable();
       resetTrackState();
       currentVideoId = nextVideoId;
@@ -1093,7 +1909,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   function handleVisibilityChange(): void {
-    if (!document.hidden && enabled) {
+    if (!document.hidden && isEnabled()) {
       renderCurrentCue(true);
       scheduleTranslations();
     }
@@ -1110,10 +1926,11 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     ) {
       return;
     }
-    if (!enabled) return;
+    useBatchMode = null;
+    resolvedSourceLangPromise = null;
+    if (!isEnabled()) return;
     // 切换后端/目标语言/源语言时清空当前译文缓存并按新设置重翻
     sessionId++;
-    resolvedSourceLangPromise = null;
     translations.clear();
     inFlightIndices.clear();
     pendingQueue = [];
@@ -1172,12 +1989,17 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     start,
     destroy,
     toggle,
+    toggleMenu,
+    closeMenu,
+    setMode,
     enable,
     disable,
     handleNavigation,
     handleResourceUrl,
     mountPlayerUi,
-    isEnabled: () => enabled,
+    isEnabled,
+    isMenuOpen: () => menuOpen,
+    getDisplayMode: () => displayMode,
     getCues: () => cues,
   };
 }
