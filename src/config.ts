@@ -41,8 +41,19 @@ interface LocalSecrets {
 }
 
 let cached: BackendConfig | null = null;
+let boundOnChanged: typeof chrome.storage.onChanged | null = null;
+
+function ensureStorageListener(): void {
+  const onChanged = typeof chrome !== 'undefined' ? chrome.storage?.onChanged : undefined;
+  if (!onChanged || boundOnChanged === onChanged) return;
+  boundOnChanged = onChanged;
+  onChanged.addListener((_changes, area) => {
+    if (area === 'sync' || area === 'local') cached = null;
+  });
+}
 
 export async function getConfig(): Promise<BackendConfig> {
+  ensureStorageListener();
   if (cached) return cached;
   const [syncRaw, localRaw] = await Promise.all([
     chrome.storage.sync.get(),
@@ -72,7 +83,3 @@ export async function saveConfig(cfg: BackendConfig): Promise<void> {
   ]);
   cached = null;
 }
-
-chrome.storage.onChanged.addListener((_changes, area) => {
-  if (area === 'sync' || area === 'local') cached = null;
-});

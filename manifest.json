@@ -29,6 +29,12 @@
       "js": ["src/content/content.ts"],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["src/content/youtube.ts"],
+      "run_at": "document_start",
+      "all_frames": false
     }
   ]
 }

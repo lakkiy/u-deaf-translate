@@ -5,7 +5,7 @@
 ## 架构
 
 ### 代码结构：`src/` 按运行上下文分一层文件夹，文件夹内平铺
-`content/`（注入网页的脚本：划词 `content.ts` + 气泡 `bubble.ts` + 整页 `page-translator.ts` + 正文识别 `page-content.ts`）、`translate/`（入口 `translate.ts` 分发到 `chrome.ts` / `llm.ts` 两个后端）、`options/`、`popup/`；`src/` 根只放 service worker `background.ts` 和两个全局共享的 `config.ts` / `languages.ts`。依赖只有一个方向：`content → translate → config/languages`，`options`、`popup → config/languages`，`background` 不 import 任何东西。约束：`config.ts` / `languages.ts` 必须保持无 DOM 副作用（options / popup 也要 import）；带顶层监听器的东西（`translate/chrome.ts` 的 pagehide/visibilitychange）只能被 content 侧引用。不追求分层架构，够读就行——新文件先想清楚属于哪个上下文再放。
+`content/`（注入网页的脚本：划词 `content.ts` + 气泡 `bubble.ts` + 整页 `page-translator.ts` + 正文识别 `page-content.ts` + YouTube 双语字幕 `youtube.ts`）、`translate/`（入口 `translate.ts` 分发到 `chrome.ts` / `llm.ts` 两个后端）、`options/`、`popup/`；`src/` 根只放 service worker `background.ts` 和两个全局共享的 `config.ts` / `languages.ts`。依赖只有一个方向：`content → translate → config/languages`，`options`、`popup → config/languages`，`background` 不 import 任何东西。约束：`config.ts` / `languages.ts` 必须保持无 DOM 副作用（options / popup 也要 import）；带顶层监听器的东西（`translate/chrome.ts` 的 pagehide/visibilitychange）只能被 content 侧引用。不追求分层架构，够读就行——新文件先想清楚属于哪个上下文再放。
 
 ### 翻译逻辑全在 content script；service worker 做菜单注册 + LLM fetch 代理
 Chrome Translator API 不能在 Worker 上下文调用，而 MV3 service worker 本质就是 worker——Chrome 内置翻译必须放 content script。早期不用 service worker（省消息传递开销），后来加"右键菜单整页翻译"被迫引入（`chrome.contextMenus` 只能在 background 注册），再后来加"自定义 LLM 后端"又借 service worker 代发 fetch（content script fetch 受页面 CORS 限制，绕不过用户配置的任意 endpoint）。`src/background.ts` 现在只做这两件事：菜单注册 + `tnyl:llm-fetch` 消息代理 fetch。
@@ -155,6 +155,9 @@ LanguageDetector 对短文本置信度低或返回 `und`。直接按英语兜底
 
 ### 整页翻译暂不支持 SPA 路由重扫
 SPA 切路由后不自动翻译新页面：监听 `currententrychange` 只做清场（清掉上一页残留的译文，见 pitfalls），新页面要再次右键触发。自动续翻需要 MutationObserver 盯内容替换，等用户反馈再考虑。
+
+### YouTube 字幕翻译收口在单文件 `src/content/youtube.ts`，靠 `PerformanceObserver` 捕获 `timedtext`
+不拆 `world: "MAIN"` 脚本（CRXJS 对含 import 的 MAIN world 脚本会生成相对路径动态 loader 导致在目标站点 404，且无需引入 `scripting` 权限或 `postMessage` 桥）：在 `manifest.json` 注册仅匹配 `https://www.youtube.com/*`、`run_at: document_start` 的隔离世界脚本，利用与页面共享的 `PerformanceObserver({ type: 'resource', buffered: true })` 被动记录播放器自己发出的同源 `/api/timedtext` URL（自带有效 `pot` token 与签名）。仅在常规播放页 `/watch` 的 `#movie_player` 控制栏挂载手动开关（不自动翻译、不支持 Shorts、切视频自动重置），开启后同源拉取字幕、解析 `json3`/XML 并合并 ASR 碎片，按当前播放进度向后 60 秒滑动窗口预翻译（复用现有 `translate()`，并发 3），并在播放器容器内自绘双语字幕层以兼容全屏。
 
 ## 错误处理
 

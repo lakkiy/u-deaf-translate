@@ -247,6 +247,11 @@
 - **真相：** 浏览器隐藏关闭状态的 popover 靠的是 UA 样式 `[popover]:not(:popover-open) { display: none; }`；而给 host 设行内 `host.style.all = 'initial'` 会把 `display` 重置为 `inline`（author 行内优先级高于 UA），导致 `hidePopover()` 只退出 Top Layer 却继续以 `position: fixed` 渲染在页面上。
 - **修复：** `src/content/bubble.ts` 在 `ensure()`/`hide()` 显式设置 `display: none !important`，在 `show()`/`showNotice()` 显式切回 `display: block !important`；同时在 `content.ts` 补 `selectionchange` 与 `window.blur` 收口（并在点击 trigger 图标的 `mousedown` 上 `preventDefault()` 避免误清选区）。已由 `tests/bubble.test.ts` 回归锁定。
 
+### YouTube 用 `display: none` 隐藏原生字幕会导致关闭双语后 ASR 旧行堆满半屏
+- **现象：** 在 YouTube 播放页开启双语字幕看十几秒后，再次点击按钮关闭双语字幕，原生英文字幕瞬间堆出 15~20 行覆盖整个画面。
+- **真相：** YouTube 自动生成字幕（ASR）的 2 行滚动窗口依赖测量容器内文本行高（`offsetHeight`）决定何时淘汰旧行。给 `.ytp-caption-window-container` 设 `display: none` 会使测量高度恒为 0，播放器误以为没超行而持续往 DOM 堆叠历史字幕；一取消隐藏便全量露出。
+- **修复：** `src/content/youtube.ts` 改用 `opacity: 0 !important; visibility: hidden !important; pointer-events: none !important;` 保留排版布局同时隐藏显示。已由 `tests/youtube.test.ts` 回归锁定。
+
 ## 浏览器限制（无解 / 设计绕过）
 
 ### Chrome 内置 PDF viewer 内 content script 不注入
