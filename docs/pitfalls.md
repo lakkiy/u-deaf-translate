@@ -257,6 +257,11 @@
 - **真相：** YouTube ASR 的每个 `event` 是按滚动行宽切分的，句号/问号往往落在 `event.segs` 中间而非末尾；旧解析器先把整个 `event.segs` 拼成一条字符串再判断句尾标点，完全错过了事件内部的句末边界，导致两句话粘连并在长度上限处拦腰切断。
 - **修复：** `src/content/youtube.ts` 的 `parseJson3Raw()` 在 ASR 轨道下利用每个词自带的 `tOffsetMs` 在句末标点（`.!?。！？…`，跳过 `Dr.`/`Mr.` 等常见缩写）处按词级时间戳精确切分，再交由 `mergeAsrRaw()` 重组为从大写开头到句号结尾的完整整句。已由 `tests/youtube.test.ts` 回归锁定。
 
+### Reddit（Shreddit）三击帖子正文或跨 `<slot>` 划词时，`Selection.toString()` 反转抓出帖子头部元数据
+- **现象：** 在新版 Reddit 帖子页三击正文段落（如 `"Beautiful boots and honestly $450..."`），页面蓝底高亮的是正文，但划词气泡译出来的却是帖子顶部信息（`Repost / Go to filson / r/filson / 16h ago / u/xxx / 标题 / Discussion`），正文一字未含。
+- **真相：** `<shreddit-post>` 的 Light DOM 子节点顺序与 Shadow DOM `<slot>` 渲染顺序相反（`slot="repost-button"` 在 Light DOM 排在 `credit-bar`/`title`/`text-body` 之前，视觉上却在 `text-body` 下方）。三击 `slot="text-body"` 末尾 `<p>` 时，Chrome 把选区终点落在 `<shreddit-post>` ShadowRoot 内紧跟其后的 `<faceplate-screen-reader-content>`（`" Upvote "`）上；`window.getSelection()` 将该 Shadow 终点重定位到 `(shreddit-post, 0)`，在 Light DOM 树序里排在 `<p>` 之前，导致 `sel.toString()` 与 `getRangeAt(0)` 反向扫过整个帖子头；甚至 `Selection.getComposedRanges({ shadowRoots })` 也按 shadow-including tree order（ShadowRoot 先于 Light 子节点）把起止点颠倒。
+- **修复：** 新增 `src/content/reddit.ts`（仅匹配 `https://*.reddit.com/*`），先通过 `sel.getComposedRanges({ shadowRoots })` 迭代下钻定位真实两端点，再沿渲染扁平树（`shadowRoot` + `<slot>` `assignedNodes({ flatten: false })` 投影后的真实视觉顺序）双向不敏感地提取可见文本与坐标，跳过 `<faceplate-screen-reader-content>` 等隐藏/噪点节点。已由 `tests/reddit.test.ts` 回归锁定。
+
 ## 浏览器限制（无解 / 设计绕过）
 
 ### Chrome 内置 PDF viewer 内 content script 不注入

@@ -27,6 +27,11 @@ function getCurrentSelection(): SelectionInfo | null {
     return { text, rect: new DOMRect(r.right - 1, r.bottom - 1, 1, 1) };
   }
 
+  const customExtractor = (
+    window as unknown as { __tnylSelectionExtractor?: () => SelectionInfo | null }
+  ).__tnylSelectionExtractor;
+  if (customExtractor) return customExtractor();
+
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
   const text = sel.toString().trim();

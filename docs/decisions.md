@@ -5,7 +5,7 @@
 ## 架构
 
 ### 代码结构：`src/` 按运行上下文分一层文件夹，文件夹内平铺
-`content/`（注入网页的脚本：划词 `content.ts` + 气泡 `bubble.ts` + 整页 `page-translator.ts` + 正文识别 `page-content.ts` + YouTube 双语字幕 `youtube.ts`）、`translate/`（入口 `translate.ts` 分发到 `chrome.ts` / `llm.ts` 两个后端）、`options/`、`popup/`；`src/` 根只放 service worker `background.ts` 和两个全局共享的 `config.ts` / `languages.ts`。依赖只有一个方向：`content → translate → config/languages`，`options`、`popup → config/languages`，`background` 不 import 任何东西。约束：`config.ts` / `languages.ts` 必须保持无 DOM 副作用（options / popup 也要 import）；带顶层监听器的东西（`translate/chrome.ts` 的 pagehide/visibilitychange）只能被 content 侧引用。不追求分层架构，够读就行——新文件先想清楚属于哪个上下文再放。
+`content/`（注入网页的脚本：划词 `content.ts` + 气泡 `bubble.ts` + 整页 `page-translator.ts` + 正文识别 `page-content.ts` + YouTube 双语字幕 `youtube.ts` + Reddit 选区修复 `reddit.ts`）、`translate/`（入口 `translate.ts` 分发到 `chrome.ts` / `llm.ts` 两个后端）、`options/`、`popup/`；`src/` 根只放 service worker `background.ts` 和两个全局共享的 `config.ts` / `languages.ts`。依赖只有一个方向：`content → translate → config/languages`，`options`、`popup → config/languages`，`background` 不 import 任何东西。约束：`config.ts` / `languages.ts` 必须保持无 DOM 副作用（options / popup 也要 import）；带顶层监听器的东西（`translate/chrome.ts` 的 pagehide/visibilitychange）只能被 content 侧引用。不追求分层架构，够读就行——新文件先想清楚属于哪个上下文再放。
 
 ### 翻译逻辑全在 content script；service worker 做菜单注册 + LLM fetch 代理
 Chrome Translator API 不能在 Worker 上下文调用，而 MV3 service worker 本质就是 worker——Chrome 内置翻译必须放 content script。早期不用 service worker（省消息传递开销），后来加"右键菜单整页翻译"被迫引入（`chrome.contextMenus` 只能在 background 注册），再后来加"自定义 LLM 后端"又借 service worker 代发 fetch（content script fetch 受页面 CORS 限制，绕不过用户配置的任意 endpoint）。`src/background.ts` 现在只做这两件事：菜单注册 + `tnyl:llm-fetch` 消息代理 fetch。
@@ -158,6 +158,9 @@ SPA 切路由后不自动翻译新页面：监听 `currententrychange` 只做清
 
 ### YouTube 字幕翻译收口在单文件 `src/content/youtube.ts`，靠 `PerformanceObserver` 捕获 `timedtext`
 不拆 `world: "MAIN"` 脚本（CRXJS 对含 import 的 MAIN world 脚本会生成相对路径动态 loader 导致在目标站点 404，且无需引入 `scripting` 权限或 `postMessage` 桥）：在 `manifest.json` 注册仅匹配 `https://www.youtube.com/*`、`run_at: document_start` 的隔离世界脚本，利用与页面共享的 `PerformanceObserver({ type: 'resource', buffered: true })` 被动记录播放器自己发出的同源 `/api/timedtext` URL（自带有效 `pot` token 与签名）。仅在常规播放页 `/watch` 的 `#movie_player` 控制栏挂载手动按钮（不自动翻译、不支持 Shorts、切视频自动重置），在 `#movie_player` 下直接挂载无裁切的 YouTube 风格悬停提示（不设原生 `title`）与点击选项菜单（双语字幕 / 仅显示译文 / 关闭，模式间切换复用已译缓存）。开启后同源拉取字幕、解析 `json3`/XML——对 ASR 轨道按词级 `tOffsetMs` 在句末标点（`.!?。！？…`，跳过常见缩写）处精确拆开并重组为完整整句（无标点长流按子句连接词与停顿软切，同时保留多段对白与 `>>` 说话人分隔）；按当前播放进度向后 60 秒滑动窗口预翻译（自定义 LLM 后端自动启用上下文批量翻译：每次最多 5 条连续字幕 + 2 条前文只读语境，并发 2，若专用单句模型如 Hy-MT 未按 `[1]..[N]` 编号输出则无缝退回逐条 `translate()`；Chrome 内置后端走单条并发 3）；播放器容器内仅展示单个电影字幕样式框（译文在上、原文在下，句间 ≤1.5s 短停顿留驻防闪黑，多段对白按段各自配对分开）以兼容全屏。
+
+### Reddit 划词选区修复独立为 `src/content/reddit.ts`，通过隔离世界钩子与 `content.ts` 解耦
+在 `manifest.json` 单独注册仅匹配 `https://*.reddit.com/*`、`run_at: document_start` 的隔离世界脚本 `src/content/reddit.ts`，不在通用 `content.ts` 塞站点特判也不增加非 Reddit 页面的包体。两份隔离世界脚本共享同一个 `window`，`reddit.ts` 注册 `window.__tnylSelectionExtractor`，`content.ts` 的 `getCurrentSelection()` 优先委托给它。核心算法利用 Chrome 137+ 原生 `Selection.prototype.getComposedRanges({ shadowRoots })` 按选区端点迭代下钻收集相关开放 `ShadowRoot`（O(shadow 深度)，避免全页扫描），再沿渲染扁平树（`shadowRoot` + `<slot>` `assignedNodes({ flatten: false })` 投影后的真实视觉顺序）提取两端点间的可见文本与 `DOMRect`，跳过 `<script>`/`<style>`/隐藏元素与 `<faceplate-screen-reader-content>`。
 
 ## 错误处理
 
