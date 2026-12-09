@@ -678,4 +678,92 @@ describe('YouTube 播放器双语字幕控制器回归测试', () => {
     expect(overlay.querySelector('.tnyl-yt-trans')?.textContent).toBe('单译:Hello there');
     ctrl.destroy();
   });
+
+  test('渐进预翻：刚开启/seek 时仅发 1 批，稳定播放 4 秒后才扩展至 25 秒预翻窗口', async () => {
+    const { video } = mountFakeWatchDom({ ccPressed: true });
+    video.currentTime = 0;
+
+    // 10 条字幕覆盖 0s..30s（每条 3s）
+    const events = Array.from({ length: 10 }, (_, i) => ({
+      tStartMs: i * 3000,
+      dDurationMs: 2800,
+      segs: [{ utf8: `Sentence number ${i + 1}.` }],
+    }));
+    const json3 = JSON.stringify({ events });
+
+    let fakeNow = 10_000;
+    const batchCalls: string[][] = [];
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => ({ ...DEFAULT_CONFIG, active: 'custom' }),
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      nowFn: () => fakeNow,
+      translateBatchFn: async (items) => {
+        batchCalls.push(items);
+        return { items: items.map((s) => `译:${s}`), targetLanguage: 'zh-Hans' };
+      },
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    await ctrl.enable('bilingual');
+    await flushMicrotasks();
+
+    // 预热期内仅翻译第 1 批（5 条），不提前预翻后面的批次
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(5);
+
+    // 推进 4.5 秒模拟稳定播放，触发 timeupdate 后才预翻 25s 窗口内剩余条目（索引 5..8，startMs <= 25s）
+    fakeNow += 4_500;
+    video.currentTime = 4.5;
+    video.dispatchEvent(new domWindow.Event('timeupdate'));
+    await flushMicrotasks();
+
+    expect(batchCalls).toHaveLength(2);
+    expect(batchCalls[1]!.length).toBeGreaterThanOrEqual(4);
+    ctrl.destroy();
+  });
+
+  test('YouTube 持久化视频缓存：二次打开命中直接渲染不发 LLM，新译文自动回写缓存', async () => {
+    const { video } = mountFakeWatchDom({ ccPressed: true });
+    video.currentTime = 0;
+
+    const json3 = JSON.stringify({
+      events: [
+        { tStartMs: 0, dDurationMs: 2800, segs: [{ utf8: 'Cached line.' }] },
+        { tStartMs: 3000, dDurationMs: 2800, segs: [{ utf8: 'Fresh line.' }] },
+      ],
+    });
+
+    const { hashString } = await import('../src/translate/cache');
+    const savedCalls: Array<{ videoId: string; cueText: string; segments: string[] }> = [];
+    const batchCalls: string[][] = [];
+
+    const ctrl = createYouTubeSubtitleController({
+      getConfigFn: async () => ({ ...DEFAULT_CONFIG, active: 'custom' }),
+      fetchFn: (async () => new Response(json3, { status: 200 })) as typeof fetch,
+      loadVideoCacheFn: async () => new Map([[hashString('Cached line.'), ['已缓存译文']]]),
+      saveVideoCacheFn: async (videoId, _scope, entries) => {
+        for (const e of entries) savedCalls.push({ videoId, ...e });
+      },
+      translateBatchFn: async (items) => {
+        batchCalls.push(items);
+        return { items: items.map((s) => `新译:${s}`), targetLanguage: 'zh-Hans' };
+      },
+    });
+
+    ctrl.mountPlayerUi();
+    ctrl.handleResourceUrl('https://www.youtube.com/api/timedtext?v=vidA&lang=en&fmt=json3');
+    await ctrl.enable('bilingual');
+    await flushMicrotasks();
+
+    // 第 1 条直接命中持久化缓存，仅第 2 条发往 LLM
+    expect(batchCalls).toEqual([['Fresh line.']]);
+    expect(savedCalls).toEqual([
+      { videoId: 'vidA', cueText: 'Fresh line.', segments: ['新译:Fresh line.'] },
+    ]);
+
+    const overlay = domDocument.getElementById('tnyl-yt-overlay') as HTMLDivElement;
+    expect(overlay.querySelector('.tnyl-yt-trans')?.textContent).toBe('已缓存译文');
+    ctrl.destroy();
+  });
 });

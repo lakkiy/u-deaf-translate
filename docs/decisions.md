@@ -162,6 +162,12 @@ SPA 切路由后不自动翻译新页面：监听 `currententrychange` 只做清
 ### Reddit 划词选区修复独立为 `src/content/reddit.ts`，通过隔离世界钩子与 `content.ts` 解耦
 在 `manifest.json` 单独注册仅匹配 `https://*.reddit.com/*`、`run_at: document_start` 的隔离世界脚本 `src/content/reddit.ts`，不在通用 `content.ts` 塞站点特判也不增加非 Reddit 页面的包体。两份隔离世界脚本共享同一个 `window`，`reddit.ts` 注册 `window.__tnylSelectionExtractor`，`content.ts` 的 `getCurrentSelection()` 优先委托给它。核心算法利用 Chrome 137+ 原生 `Selection.prototype.getComposedRanges({ shadowRoots })` 按选区端点迭代下钻收集相关开放 `ShadowRoot`（O(shadow 深度)，避免全页扫描），再沿渲染扁平树（`shadowRoot` + `<slot>` `assignedNodes({ flatten: false })` 投影后的真实视觉顺序）提取两端点间的可见文本与 `DOMRect`，跳过 `<script>`/`<style>`/隐藏元素与 `<faceplate-screen-reader-content>`。
 
+### 自定义 LLM 的持久化译文缓存、渐进预翻、短段合批与 Token 用量统计
+- **持久化缓存放在 `chrome.storage.local`（`src/translate/cache.ts`）而非页面 `IndexedDB`**：`IndexedDB` 在 content script 中按网站源隔离，无法跨站复用也无法在设置页统一查看与清空；`chrome.storage.local` 扩展域共享且已有 10 MB 配额。拆为通用文本 LRU（最多 500 条，key 含端点/模型/系统与用户提示词/目标语言/原文双路哈希）与按视频分键存储的 YouTube 字幕 LRU（`tnyl_cache_yt_<videoId>` + 索引，最多 20 个视频，按端点/模型/目标语言/轨道语言 scope 隔离），仅缓存自定义 LLM 结果（Chrome 内置翻译本就本地免费）。
+- **YouTube 渐进预翻**：`enable()` 或 `seeked` 后进入 4 秒预热期（或视频暂停期间），仅派发当前 1 批（最多 5 条 / 750 字符，并发 1），稳定播放后再扩展到 25 秒预翻窗口（替代原先一上来直接拉 60 秒），减少快进找片段时的无效 Token 消耗。
+- **整页短段合批（`src/content/page-translator.ts` + `src/translate/batch.ts`）**：视口 `IntersectionObserver` 回调按 35ms 聚合相邻段落，先批量查缓存直接渲染，未命中的连续短段落（< 280 字）按最多 6 段 / 800 字合并为单次 `[1]..[N]` 编号请求，复用与 YouTube 一致的 `parseBatchTranslation` 并在专用单句模型不守格式时无缝退回逐段翻译；长段落仍单独翻译。
+- **Token 用量统计在后台单点落盘（`src/translate/usage.ts` + `src/background.ts`）**：所有自定义 LLM 请求统一经 `background.ts` 的 `tnyl:llm-fetch` 发出，在此解析 `usage`（兼容 OpenAI `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens`、Anthropic `cache_read_input_tokens`）并通过串行写队列写入 `chrome.storage.local`（保留近 30 天按日明细）；content script 的缓存命中也通过 `tnyl:record-cache-hit` 交由后台串行累计，避免跨上下文写竞争。设置页用纯内联 SVG（零图表库依赖）展示 KPI 与近 14 天按日折线图（输入/前缀缓存/输出），并支持一键清空缓存与重置统计。
+
 ## 错误处理
 
 ### 错误信息用中文，语言名走 `getLanguageDisplayName`

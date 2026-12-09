@@ -1,7 +1,17 @@
 import { getConfig } from '../config';
 import { pickTargetLanguage } from '../languages';
+import { buildBatchPrompt, parseBatchTranslation } from '../translate/batch';
+import {
+  buildYouTubeCacheScope,
+  hashString,
+  loadYouTubeVideoCache,
+  saveYouTubeVideoCues,
+} from '../translate/cache';
 import { translateViaLlm } from '../translate/llm';
 import { resolveSourceLanguage, translate } from '../translate/translate';
+import { notifyCacheHit } from '../translate/usage';
+
+export { buildBatchPrompt, parseBatchTranslation };
 
 export interface SubtitleCue {
   startMs: number;
@@ -54,7 +64,8 @@ const MENU_ID = 'tnyl-yt-menu';
 const OVERLAY_ID = 'tnyl-yt-overlay';
 const ACTIVE_PLAYER_CLASS = 'tnyl-yt-active';
 
-const LOOKAHEAD_MS = 60_000;
+const STEADY_LOOKAHEAD_MS = 25_000;
+const LOOKAHEAD_WARMUP_MS = 4_000;
 const MAX_CONCURRENT = 3;
 const MAX_CONCURRENT_BATCHES = 2;
 const BATCH_MAX_CUES = 5;
@@ -562,62 +573,6 @@ export function findDisplayCueIndex(cues: readonly SubtitleCue[], timeMs: number
   return -1;
 }
 
-export function buildBatchPrompt(items: readonly string[], contextBefore: readonly string[]): string {
-  const parts: string[] = [];
-  if (contextBefore.length > 0) {
-    parts.push('前文参考（仅作语境，不要翻译输出）：');
-    for (const line of contextBefore) {
-      parts.push(`- ${line}`);
-    }
-    parts.push('');
-  }
-  parts.push('待翻译字幕：');
-  for (let i = 0; i < items.length; i++) {
-    parts.push(`[${i + 1}] ${items[i]}`);
-  }
-  return parts.join('\n');
-}
-
-export function parseBatchTranslation(rawOutput: string, expectedCount: number): string[] | null {
-  if (expectedCount <= 0) return [];
-  const cleaned = rawOutput
-    .trim()
-    .replace(/^```[a-zA-Z0-9_-]*\s*\n?/, '')
-    .replace(/\n?```\s*$/, '')
-    .trim();
-  if (!cleaned) return null;
-
-  const map = new Map<number, string>();
-  let currentId: number | null = null;
-  for (const rawLine of cleaned.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^[\[【](\d+)[\]】]\s*[:：]?\s*(.*)$/.exec(line);
-    if (match) {
-      const id = Number.parseInt(match[1]!, 10);
-      if (!Number.isFinite(id) || id < 1 || id > expectedCount || map.has(id)) {
-        return null;
-      }
-      currentId = id;
-      map.set(id, (match[2] ?? '').trim());
-    } else if (currentId !== null) {
-      const prev = map.get(currentId) ?? '';
-      map.set(currentId, prev ? `${prev} ${line}` : line);
-    } else {
-      return null;
-    }
-  }
-
-  if (map.size !== expectedCount) return null;
-  const result: string[] = [];
-  for (let i = 1; i <= expectedCount; i++) {
-    const text = map.get(i)?.trim();
-    if (!text) return null;
-    result.push(text);
-  }
-  return result;
-}
-
 // ---------------------------------------------------------------------------
 // YouTube Watch 播放器双语字幕控制器
 // ---------------------------------------------------------------------------
@@ -637,6 +592,9 @@ interface ControllerDeps {
   resolveSourceLangFn?: typeof resolveSourceLanguage;
   getConfigFn?: typeof getConfig;
   fetchFn?: typeof fetch;
+  nowFn?: () => number;
+  loadVideoCacheFn?: typeof loadYouTubeVideoCache;
+  saveVideoCacheFn?: typeof saveYouTubeVideoCues;
 }
 
 export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
@@ -644,6 +602,9 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   const resolveSourceLangFn = deps.resolveSourceLangFn ?? resolveSourceLanguage;
   const getConfigFn = deps.getConfigFn ?? getConfig;
   const fetchFn = deps.fetchFn ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+  const nowFn = deps.nowFn ?? (() => Date.now());
+  const loadVideoCacheFn = deps.loadVideoCacheFn ?? loadYouTubeVideoCache;
+  const saveVideoCacheFn = deps.saveVideoCacheFn ?? saveYouTubeVideoCues;
 
   const capturedTracks = new Map<string, TrackCapture>();
   const ownFetchUrls = new Set<string>();
@@ -655,12 +616,16 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   let currentVideoId: string | null = null;
   let activeTrackUrl = '';
   let activeTrackLang = '';
+  let activeCacheScope = '';
   let resolvedSourceLangPromise: Promise<string> | null = null;
   let useBatchMode: boolean | null = null;
   let resolvingBatchMode = false;
+  let lookaheadWarmupUntil = 0;
+  let warmupTimer: ReturnType<typeof setTimeout> | null = null;
 
   let cues: SubtitleCue[] = [];
   const translations = new Map<number, TranslatedEntry>();
+  const persistedCacheHits = new Set<number>();
   const inFlightIndices = new Set<number>();
   let pendingQueue: number[] = [];
   let inFlightCount = 0;
@@ -1250,12 +1215,37 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     updateMenuState();
   }
 
+  function clearWarmupTimer(): void {
+    if (warmupTimer !== null) {
+      clearTimeout(warmupTimer);
+      warmupTimer = null;
+    }
+  }
+
+  function resetLookaheadWarmup(): void {
+    clearWarmupTimer();
+    lookaheadWarmupUntil = nowFn() + LOOKAHEAD_WARMUP_MS;
+    const mySession = sessionId;
+    warmupTimer = setTimeout(() => {
+      warmupTimer = null;
+      if (mySession === sessionId && isEnabled()) {
+        scheduleTranslations();
+      }
+    }, LOOKAHEAD_WARMUP_MS + 50);
+  }
+
+  function isWarmingUp(): boolean {
+    return nowFn() < lookaheadWarmupUntil || Boolean(videoEl?.paused);
+  }
+
   function resetTrackState(): void {
     activeTrackUrl = '';
     activeTrackLang = '';
+    activeCacheScope = '';
     resolvedSourceLangPromise = null;
     cues = [];
     translations.clear();
+    persistedCacheHits.clear();
     inFlightIndices.clear();
     pendingQueue = [];
     lastRenderedIndex = -2;
@@ -1265,6 +1255,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   function disable(): void {
     displayMode = 'off';
     sessionId++;
+    clearWarmupTimer();
     pendingQueue = [];
     inFlightIndices.clear();
     playerEl?.classList.remove(ACTIVE_PLAYER_CLASS);
@@ -1337,6 +1328,34 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     return waitPromise;
   }
 
+  async function hydrateVideoCache(mySession: number): Promise<void> {
+    activeCacheScope = '';
+    persistedCacheHits.clear();
+    if (!currentVideoId || cues.length === 0) return;
+    try {
+      const cfg = await getConfigFn();
+      if (mySession !== sessionId || cfg.active !== 'custom') return;
+      const sourceLang = await resolveTrackSourceLanguage(cues[0]!.text);
+      if (mySession !== sessionId) return;
+      const explicitSource = Boolean(cfg.sourceLanguage && cfg.sourceLanguage !== 'auto');
+      const targetLanguage = pickTargetLanguage(sourceLang, cfg.targetLanguage, explicitSource);
+      const scope = buildYouTubeCacheScope(cfg.custom, targetLanguage, activeTrackLang);
+      activeCacheScope = scope;
+
+      const cached = await loadVideoCacheFn(currentVideoId, scope);
+      if (mySession !== sessionId || cached.size === 0) return;
+
+      for (let i = 0; i < cues.length; i++) {
+        const hit = cached.get(hashString(cues[i]!.text));
+        if (!hit || hit.length === 0) continue;
+        translations.set(i, { segments: hit, targetLanguage });
+        persistedCacheHits.add(i);
+      }
+    } catch (err) {
+      console.warn('[叫你翻译你聋吗] 加载字幕缓存失败:', err);
+    }
+  }
+
   async function loadTrackAndStart(
     track: TrackCapture,
     mySession: number,
@@ -1387,6 +1406,9 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     cues = parsed;
     playerEl?.classList.add(ACTIVE_PLAYER_CLASS);
     clearNoticeTimer();
+    await hydrateVideoCache(mySession);
+    if (mySession !== sessionId) return;
+    resetLookaheadWarmup();
     renderCurrentCue(true);
     scheduleTranslations();
   }
@@ -1412,6 +1434,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     // 若之前已加载同一条轨且有缓存，直接恢复显示并继续预翻译
     if (track && track.url === activeTrackUrl && cues.length > 0) {
       playerEl.classList.add(ACTIVE_PLAYER_CLASS);
+      resetLookaheadWarmup();
       renderCurrentCue(true);
       scheduleTranslations();
       return;
@@ -1508,6 +1531,9 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     const cue = cues[idx]!;
     const segments = splitCueSegments(cue.text);
     const entry = translations.get(idx);
+    if (entry && persistedCacheHits.delete(idx)) {
+      notifyCacheHit(1);
+    }
 
     const renderKey = [
       displayMode,
@@ -1563,7 +1589,8 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   function pumpSingleQueue(mySession: number): void {
-    while (inFlightCount < MAX_CONCURRENT && pendingQueue.length > 0) {
+    const maxConcurrent = isWarmingUp() ? 1 : MAX_CONCURRENT;
+    while (inFlightCount < maxConcurrent && pendingQueue.length > 0) {
       if (!isEnabled() || document.hidden || mySession !== sessionId) return;
       const idx = pendingQueue.shift();
       if (idx === undefined) return;
@@ -1582,10 +1609,16 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
           if (mySession !== sessionId) return;
           const results = await Promise.all(segments.map((seg) => translateFn(seg, sourceLang)));
           if (mySession !== sessionId) return;
+          const translatedSegments = results.map((r) => r.text);
           translations.set(idx, {
-            segments: results.map((r) => r.text),
+            segments: translatedSegments,
             targetLanguage: results[0]?.targetLanguage ?? 'zh-Hans',
           });
+          if (activeCacheScope && currentVideoId) {
+            void saveVideoCacheFn(currentVideoId, activeCacheScope, [
+              { cueText: cue.text, segments: translatedSegments },
+            ]);
+          }
         } catch (err) {
           if (mySession !== sessionId) return;
           const msg = err instanceof Error ? err.message : '翻译失败';
@@ -1611,7 +1644,8 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
   }
 
   function pumpBatchQueue(mySession: number): void {
-    while (inFlightCount < MAX_CONCURRENT_BATCHES && pendingQueue.length > 0) {
+    const maxConcurrent = isWarmingUp() ? 1 : MAX_CONCURRENT_BATCHES;
+    while (inFlightCount < maxConcurrent && pendingQueue.length > 0) {
       if (!isEnabled() || document.hidden || mySession !== sessionId) return;
 
       const batchIndices: number[] = [];
@@ -1670,14 +1704,20 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
           }
 
           let cursor = 0;
+          const toCache: Array<{ cueText: string; segments: string[] }> = [];
           for (let i = 0; i < batchIndices.length; i++) {
             const idx = batchIndices[i]!;
             const count = perCueCounts[i]!;
+            const segs = batchResult.items.slice(cursor, cursor + count);
             translations.set(idx, {
-              segments: batchResult.items.slice(cursor, cursor + count),
+              segments: segs,
               targetLanguage: batchResult.targetLanguage,
             });
+            toCache.push({ cueText: cues[idx]!.text, segments: segs });
             cursor += count;
+          }
+          if (activeCacheScope && currentVideoId && toCache.length > 0) {
+            void saveVideoCacheFn(currentVideoId, activeCacheScope, toCache);
           }
         } catch (err) {
           if (mySession !== sessionId) return;
@@ -1752,12 +1792,25 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
       if (startIdx === -1) return;
     }
 
+    const warmingUp = isWarmingUp();
     const nextQueue: number[] = [];
+    let queuedChars = 0;
     for (let i = startIdx; i < cues.length; i++) {
       const cue = cues[i]!;
-      if (cue.startMs > nowMs + LOOKAHEAD_MS) break;
+      if (cue.startMs > nowMs + STEADY_LOOKAHEAD_MS) break;
       if (!translations.has(i) && !inFlightIndices.has(i)) {
+        if (warmingUp && nextQueue.length > 0) {
+          const prevIdx = nextQueue[nextQueue.length - 1]!;
+          if (
+            i !== prevIdx + 1 ||
+            nextQueue.length >= BATCH_MAX_CUES ||
+            queuedChars + cue.text.length > BATCH_MAX_CHARS
+          ) {
+            break;
+          }
+        }
         nextQueue.push(i);
+        queuedChars += cue.text.length;
       }
     }
     pendingQueue = nextQueue;
@@ -1772,6 +1825,7 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
 
   const onSeeked = (): void => {
     if (!isEnabled()) return;
+    resetLookaheadWarmup();
     renderCurrentCue(true);
     scheduleTranslations();
   };
@@ -1930,12 +1984,18 @@ export function createYouTubeSubtitleController(deps: ControllerDeps = {}) {
     resolvedSourceLangPromise = null;
     if (!isEnabled()) return;
     // 切换后端/目标语言/源语言时清空当前译文缓存并按新设置重翻
-    sessionId++;
+    const mySession = ++sessionId;
+    activeCacheScope = '';
     translations.clear();
+    persistedCacheHits.clear();
     inFlightIndices.clear();
     pendingQueue = [];
-    renderCurrentCue(true);
-    scheduleTranslations();
+    void hydrateVideoCache(mySession).then(() => {
+      if (mySession !== sessionId || !isEnabled()) return;
+      resetLookaheadWarmup();
+      renderCurrentCue(true);
+      scheduleTranslations();
+    });
   }
 
   function start(): void {

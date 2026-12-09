@@ -13,6 +13,15 @@ import {
   TARGET_LANGUAGE_OPTIONS,
 } from '../languages';
 import { PARAM_PRESETS, PROMPT_PRESETS } from './prompts';
+import {
+  clearTranslationCache,
+  getCacheStats,
+  TEXT_CACHE_KEY,
+  YT_CACHE_INDEX_KEY,
+  YT_CACHE_PREFIX,
+} from '../translate/cache';
+import { clearUsageData, getUsageData, USAGE_STORAGE_KEY } from '../translate/usage';
+import { renderUsageAndCacheDashboard } from './usage-chart';
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   const e = document.getElementById(id);
@@ -311,6 +320,35 @@ async function handleSave(): Promise<void> {
   }
 }
 
+async function refreshUsageAndCache(): Promise<void> {
+  try {
+    const [usage, cache] = await Promise.all([getUsageData(), getCacheStats()]);
+    renderUsageAndCacheDashboard(document, usage, cache);
+  } catch (err) {
+    console.warn('[options] 加载用量或缓存统计失败:', err);
+  }
+}
+
+async function handleClearCache(): Promise<void> {
+  try {
+    await clearTranslationCache();
+    await refreshUsageAndCache();
+    setStatus('已清空本地译文缓存', 'ok');
+  } catch (err) {
+    setStatus(`清空缓存失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+  }
+}
+
+async function handleClearUsage(): Promise<void> {
+  try {
+    await clearUsageData();
+    await refreshUsageAndCache();
+    setStatus('已重置 Token 用量统计', 'ok');
+  } catch (err) {
+    setStatus(`重置用量失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+  }
+}
+
 async function init(): Promise<void> {
   el<HTMLImageElement>('logo').src = chrome.runtime.getURL('icons/icon-48.png');
   el('version').textContent = `v${chrome.runtime.getManifest().version}`;
@@ -353,12 +391,27 @@ async function init(): Promise<void> {
   });
   el('save').addEventListener('click', () => void handleSave());
   el('reset').addEventListener('click', handleResetAll);
+  el('clearCacheBtn').addEventListener('click', () => void handleClearCache());
+  el('clearUsageBtn').addEventListener('click', () => void handleClearUsage());
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    const touched = Object.keys(changes).some(
+      (k) =>
+        k === USAGE_STORAGE_KEY ||
+        k === TEXT_CACHE_KEY ||
+        k === YT_CACHE_INDEX_KEY ||
+        k.startsWith(YT_CACHE_PREFIX),
+    );
+    if (touched) void refreshUsageAndCache();
+  });
 
   try {
     loadIntoForm(await getConfig());
   } catch (err) {
     setStatus(`加载配置失败：${err instanceof Error ? err.message : String(err)}`, 'error');
   }
+  await refreshUsageAndCache();
 }
 
 document.addEventListener('DOMContentLoaded', () => void init());

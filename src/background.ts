@@ -1,3 +1,5 @@
+import { extractUsageFromResponse, recordUsage } from './translate/usage';
+
 const MENU_ID = 'tnyl-translate-page';
 const SELECTION_MENU_ID = 'tnyl-translate-selection';
 const LLM_FETCH_TIMEOUT_MS = 60_000;
@@ -32,6 +34,17 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'tnyl:record-cache-hit') {
+    const count = typeof message.count === 'number' && message.count > 0 ? message.count : 1;
+    void recordUsage({
+      requests: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+      cacheHits: count,
+    });
+    return;
+  }
   if (message?.type !== 'tnyl:llm-fetch') return;
   (async () => {
     try {
@@ -53,6 +66,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       const data = await resp.json();
+      void recordUsage(extractUsageFromResponse(data));
       sendResponse({ ok: true, status: resp.status, data });
     } catch (err) {
       const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
